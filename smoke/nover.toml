@@ -1,0 +1,9 @@
+[plugin]
+id = "noverlib_smoke"
+name = "NoverLib Smoke"
+entry = "noverlib_smoke.py"
+version = "0.1.0"
+
+[build]
+vendor_dir = "_vendor"
+dist_dir = "dist"
