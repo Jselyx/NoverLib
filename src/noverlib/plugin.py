@@ -1,0 +1,638 @@
+"""Declarative BasePlugin implementation and handler dispatcher."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any, ClassVar
+
+from noverlib._host import (
+    HostAppEvent,
+    HostBasePlugin,
+    HostHookResult,
+    HostHookStrategy,
+    app_event_name,
+    make_file_info,
+    make_intent_info,
+    make_menu_item,
+)
+from noverlib.client import Client
+from noverlib.compat import HOST, Feature, HostInfo
+from noverlib.contracts import (
+    Action,
+    AppEvent,
+    Decision,
+    Event,
+    RequestEvent,
+    ResponseEvent,
+    SendEvent,
+    UpdateEvent,
+    UpdatesEvent,
+    keep,
+)
+from noverlib.decorators import HandlerInfo, HookKind, get_handler_info
+from noverlib.errors import ConfigError, HandlerError, RegisterError
+from noverlib.integrations import (
+    FileInfo,
+    FileOpen,
+    IntegrationInfo,
+    IntentEvent,
+    IntentInfo,
+    MenuClick,
+    MenuInfo,
+    get_integration_info,
+)
+from noverlib.settings import Settings
+from noverlib.storage import JsonValue, StateStore
+from noverlib.tasks import TaskGroup
+from noverlib.ui import ui
+from noverlib.xposed import (
+    Call,
+    ConstructorRef,
+    MethodRef,
+    XposedInfo,
+    XposedPhase,
+    get_xposed_info,
+)
+
+HOST_CALLBACKS = {
+    "on_plugin_load",
+    "on_plugin_unload",
+    "on_app_event",
+    "pre_request_hook",
+    "post_request_hook",
+    "on_update_hook",
+    "on_updates_hook",
+    "on_send_message_hook",
+    "create_settings",
+}
+
+# эти имена займешь и диспетчер тихо помрет
+# потом сидиш смотриш почему декоратор чисто для красоты
+
+
+@dataclass(slots=True)
+class HandlerState:
+    """Runtime state for one decorated function."""
+
+    name: str
+    info: HandlerInfo
+    function: Callable[[Event], Decision[Any] | None]
+    errors: int = 0
+    calls: int = 0
+    disabled: bool = False
+    last_error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HandlerStatus:
+    """Public diagnostics snapshot."""
+
+    name: str
+    kind: str
+    calls: int
+    errors: int
+    disabled: bool
+    last_error: str | None
+
+
+@dataclass(slots=True)
+class XposedState:
+    name: str
+    info: XposedInfo
+    function: Callable[[Call], Any]
+    errors: int = 0
+    calls: int = 0
+    disabled: bool = False
+    last_error: str | None = None
+
+
+@dataclass(slots=True)
+class IntegrationState:
+    name: str
+    info: IntegrationInfo
+    function: Callable[[Any], Any]
+    errors: int = 0
+    calls: int = 0
+    disabled: bool = False
+    last_error: str | None = None
+
+
+RuntimeState = HandlerState | XposedState | IntegrationState
+
+
+class NoverPlugin(HostBasePlugin):
+    """Base class which turns decorators into exteraGram host callbacks."""
+
+    need_features: ClassVar[tuple[Feature, ...]] = (Feature.CORE_HOOKS,)
+    host_info: ClassVar[HostInfo] = HOST
+    settings_type: ClassVar[type[Settings]] = Settings
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # назвал так метод ну все красавец разломал базовый хук
+        forbidden = HOST_CALLBACKS.intersection(cls.__dict__)
+        if forbidden:
+            names = ", ".join(sorted(forbidden))
+            raise ConfigError(
+                f"{cls.__name__} overrides reserved host callback(s): {names}; use @on decorators",
+                details={"callbacks": sorted(forbidden)},
+            )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.settings = self.settings_type(self)
+        self._nover_handlers = self._find_handlers()
+        self._nover_xposed = self._find_xposed()
+        self._nover_integrations = self._find_integrations()
+        self.tasks = TaskGroup(self.log)
+        self.ui = ui
+        self._nover_stores: dict[str, StateStore] = {}
+        self._nover_loaded = False
+
+    def on_plugin_load(self) -> None:
+        # сначала чекаю че хост ваще умеет
+        # если нет то нет
+        # полуплагин который тип работает оставим гениям из стора
+        self.host_info.need(*self.need_features)
+        self._register_host_hooks()
+        self._register_xposed_hooks()
+        self._register_integrations()
+        self._run_lifecycle(HookKind.LOAD, strict=True)
+        self._nover_loaded = True
+
+    def on_plugin_unload(self) -> None:
+        try:
+            self._run_lifecycle(HookKind.UNLOAD, strict=False)
+        finally:
+            self.tasks.stop_all()
+            self._nover_loaded = False
+
+    def on_app_event(self, event_type: HostAppEvent) -> None:
+        name = app_event_name(event_type)
+        event = AppEvent(plugin=self, name=name, event=name)
+        self._run_matching(HookKind.APP, name, event)
+
+    def pre_request_hook(self, request_name: str, account: int, request: Any) -> HostHookResult:
+        event = RequestEvent(self, request_name, account, request)
+        decision = self._run_matching(HookKind.REQUEST, request_name, event)
+        return self._host_result(decision, "request")
+
+    def post_request_hook(
+        self,
+        request_name: str,
+        account: int,
+        response: Any,
+        error: Any,
+    ) -> HostHookResult:
+        event = ResponseEvent(self, request_name, account, response, error)
+        decision = self._run_matching(HookKind.RESPONSE, request_name, event)
+        return self._host_result(decision, "response")
+
+    def on_update_hook(self, update_name: str, account: int, update: Any) -> HostHookResult:
+        event = UpdateEvent(self, update_name, account, update)
+        decision = self._run_matching(HookKind.UPDATE, update_name, event)
+        return self._host_result(decision, "update")
+
+    def on_updates_hook(self, container_name: str, account: int, updates: Any) -> HostHookResult:
+        event = UpdatesEvent(self, container_name, account, updates)
+        decision = self._run_matching(HookKind.UPDATES, container_name, event)
+        return self._host_result(decision, "updates")
+
+    def on_send_message_hook(self, account: int, params: Any) -> HostHookResult:
+        event = SendEvent(self, "send_message", account, params)
+        decision = self._run_matching(HookKind.SEND, "send_message", event)
+        return self._host_result(decision, "params")
+
+    def create_settings(self) -> list[Any]:
+        return self.settings.rows()
+
+    def handler_status(self) -> tuple[HandlerStatus, ...]:
+        """Return a stable diagnostics snapshot without exposing mutable state."""
+
+        # наружу копии а то щас кто нить выключит хук через объект из диагностики
+        return (
+            tuple(
+                HandlerStatus(
+                    state.name,
+                    state.info.kind.value,
+                    state.calls,
+                    state.errors,
+                    state.disabled,
+                    state.last_error,
+                )
+                for state in self._nover_handlers
+            )
+            + tuple(
+                HandlerStatus(
+                    state.name,
+                    state.info.phase.value,
+                    state.calls,
+                    state.errors,
+                    state.disabled,
+                    state.last_error,
+                )
+                for state in self._nover_xposed
+            )
+            + tuple(
+                HandlerStatus(
+                    state.name,
+                    state.info.kind.value,
+                    state.calls,
+                    state.errors,
+                    state.disabled,
+                    state.last_error,
+                )
+                for state in self._nover_integrations
+            )
+        )
+
+    def account(self, account: int | None = None) -> Client:
+        """Return an account-bound client; requires SDK 1.4.5+."""
+
+        return Client.from_host(account, host=self.host_info)
+
+    def state(
+        self,
+        name: str = "state",
+        *,
+        defaults: dict[str, JsonValue] | None = None,
+    ) -> StateStore:
+        """Return one cached JSON store scoped to this plugin."""
+
+        # один файл один store
+        # два локера на один json это уже мультиплеер
+        # кто последний записал тот меллстрой
+        # мне такое не надо
+        if name not in self._nover_stores:
+            self._nover_stores[name] = StateStore(self, name, defaults=defaults)
+        return self._nover_stores[name]
+
+    def enable_handler(self, name: str) -> bool:
+        """Re-enable every disabled handler with the given method name."""
+
+        # имя одно а хуков под ним мб пачка включаю всю пачку
+        changed = False
+        for state in self._nover_handlers:
+            if state.name == name and state.disabled:
+                state.disabled = False
+                state.errors = 0
+                state.last_error = None
+                changed = True
+        for xstate in self._nover_xposed:
+            if xstate.name == name and xstate.disabled:
+                xstate.disabled = False
+                xstate.errors = 0
+                xstate.last_error = None
+                changed = True
+        for integration_state in self._nover_integrations:
+            if integration_state.name == name and integration_state.disabled:
+                integration_state.disabled = False
+                integration_state.errors = 0
+                integration_state.last_error = None
+                changed = True
+        return changed
+
+    def iduNahui(self, state: RuntimeState) -> None:
+        # один уехал остальные стоят
+        # весь плагин рубить из за одного гения это айпад кид архитектура
+        state.disabled = True
+        self.log(
+            f"NoverLib disabled {state.name} after {state.errors} consecutive errors: "
+            f"{state.last_error}"
+        )
+
+    def tralaleloTralala(
+        self,
+        state: RuntimeState,
+        error: Exception,
+        source: str = "",
+    ) -> None:
+        state.errors += 1
+        state.last_error = f"{type(error).__name__}: {error}"
+        if state.errors >= state.info.max_errors:
+            # ахуеть опять
+            # ошибок уже столько сколько разрешили
+            # вы там че ебнулись нахуй или кнопку уронить обработчик зажали
+            # все тралалеро тралала этот конкретный пассажир приехал
+            self.iduNahui(state)
+            return
+        label = f"{source} " if source else ""
+        self.log(
+            f"NoverLib {label}handler {state.name} failed "
+            f"({state.errors}/{state.info.max_errors}): {state.last_error}"
+        )
+
+    def _find_handlers(self) -> list[HandlerState]:
+        states: list[HandlerState] = []
+        seen_names: set[str] = set()
+        for cls in type(self).__mro__:
+            if cls in {NoverPlugin, HostBasePlugin, object}:
+                continue
+            for name, member in cls.__dict__.items():
+                # если наследник метод переписал старый декор не воскресает
+                # дедовский хук отдыхает
+                # а ничо тот факт что override это override
+                if name in seen_names or not callable(member):
+                    continue
+                seen_names.add(name)
+                bound = getattr(self, name)
+                for info in get_handler_info(member):
+                    states.append(HandlerState(name, info, bound))
+        return sorted(states, key=lambda state: state.info.priority, reverse=True)
+
+    def _register_host_hooks(self) -> None:
+        hooks: dict[tuple[str, bool], int] = {}
+        send_priority: int | None = None
+        # хосту один callback иначе цепь бахнет столько раз сколько в ней хуков лол
+        for state in self._nover_handlers:
+            info = state.info
+            if info.kind in {
+                HookKind.REQUEST,
+                HookKind.RESPONSE,
+                HookKind.UPDATE,
+                HookKind.UPDATES,
+            }:
+                for name in info.names:
+                    key = (name, info.match_substring)
+                    hooks[key] = max(hooks.get(key, info.priority), info.priority)
+            elif info.kind is HookKind.SEND:
+                send_priority = (
+                    info.priority if send_priority is None else max(send_priority, info.priority)
+                )
+        for (name, match_substring), priority in hooks.items():
+            self.add_hook(name, match_substring=match_substring, priority=priority)
+        if send_priority is not None:
+            self.add_on_send_message_hook(priority=send_priority)
+
+    def _find_xposed(self) -> list[XposedState]:
+        states: list[XposedState] = []
+        seen_names: set[str] = set()
+        for cls in type(self).__mro__:
+            if cls in {NoverPlugin, HostBasePlugin, object}:
+                continue
+            for name, member in cls.__dict__.items():
+                if name in seen_names or not callable(member):
+                    continue
+                seen_names.add(name)
+                bound = getattr(self, name)
+                for info in get_xposed_info(member):
+                    states.append(XposedState(name, info, bound))
+        return sorted(states, key=lambda state: state.info.priority, reverse=True)
+
+    def _find_integrations(self) -> list[IntegrationState]:
+        states: list[IntegrationState] = []
+        seen_names: set[str] = set()
+        for cls in type(self).__mro__:
+            if cls in {NoverPlugin, HostBasePlugin, object}:
+                continue
+            for name, member in cls.__dict__.items():
+                if name in seen_names or not callable(member):
+                    continue
+                seen_names.add(name)
+                bound = getattr(self, name)
+                for info in get_integration_info(member):
+                    states.append(IntegrationState(name, info, bound))
+        return states
+
+    def _register_integrations(self) -> None:
+        for state in self._nover_integrations:
+            try:
+                if isinstance(state.info, MenuInfo):
+                    self._register_menu(state, state.info)
+                elif isinstance(state.info, IntentInfo):
+                    self._register_intent(state, state.info)
+                elif isinstance(state.info, FileInfo):
+                    self._register_file(state, state.info)
+            except Exception as error:
+                # не смог зарегать значит кнопки не будет
+                # делать вид что она есть не буду
+                # пу пу пу апи закончился
+                raise RegisterError(
+                    f"could not register {state.info.kind.value} handler {state.name}: {error}",
+                    details={"handler": state.name, "kind": state.info.kind.value},
+                ) from error
+
+    def _register_menu(self, state: IntegrationState, info: MenuInfo) -> None:
+        def callback(context: dict[str, Any]) -> None:
+            event = MenuClick(plugin=self, name=state.name, context=context)
+            self._call_integration(state, event)
+
+        data = make_menu_item(
+            place=info.place.value,
+            text=info.text,
+            on_click=callback,
+            item_id=info.item_id,
+            icon=info.icon,
+            subtext=info.subtext,
+            condition=info.condition,
+            priority=info.priority,
+        )
+        self.add_menu_item(data)
+
+    def _register_intent(self, state: IntegrationState, info: IntentInfo) -> None:
+        def callback(**values: Any) -> bool | None:
+            # через kwargs забираю весь суп а дальше уже норм event
+            event = IntentEvent(plugin=self, name=state.name, data=values)
+            result = self._call_integration(state, event)
+            return result is True if info.before else None
+
+        data, hook_type = make_intent_info(
+            before=info.before,
+            callback=callback,
+            scheme=info.scheme,
+            host=info.host,
+            path=info.path,
+            required_path_args_names=list(info.required_query) or None,
+            priority=info.priority,
+            action=info.action,
+            whitelist_flags=list(info.allow_flags) or None,
+            blacklist_flags=list(info.deny_flags) or None,
+            type=info.mime_type,
+            categories=list(info.categories) or None,
+        )
+        self.add_intent_hook(data, hook_type)
+
+    def _register_file(self, state: IntegrationState, info: FileInfo) -> None:
+        def callback(args: Any) -> None:
+            # хост опять принес матрешку из полей
+            # нужное вытащу
+            # raw тоже оставлю вдруг завтра туда засунут еще один controller
+            # они могут
+            event = FileOpen(
+                plugin=self,
+                name=state.name,
+                place=args.place,
+                file=args.file,
+                file_name=args.file_name,
+                message=args.message,
+                activity=args.activity,
+                parent_fragment=getattr(args, "parent_fragment", None),
+                raw=args,
+            )
+            self._call_integration(state, event)
+
+        data = make_file_info(
+            ext=info.extension,
+            on_click=callback,
+            whitelist_places=[place.value for place in info.only_places],
+            blacklist_places=[place.value for place in info.except_places],
+            get_icon=info.icon,
+        )
+        self.add_file_hook(data)
+
+    def _register_xposed_hooks(self) -> None:
+        for state in self._nover_xposed:
+            info = state.info
+            target = info.target
+            # replace цепляю через before да
+            # сначала мой код должен не сдохнуть
+            # ток потом setResult
+            # иначе оригинал уже убили а питон такой ой
+            # гениально было бы
+            before = self._xposed_callback(state) if info.phase is not XposedPhase.AFTER else None
+            after = self._xposed_callback(state) if info.phase is XposedPhase.AFTER else None
+            kwargs = {
+                "priority": info.priority,
+                "before": before,
+                "after": after,
+                "before_filters": list(info.filters) if before else None,
+                "after_filters": list(info.filters) if after else None,
+            }
+            if isinstance(target, MethodRef) and target.all_overloads:
+                # все overload это класс плюс имя а один это member канеш почему бы и нет
+                self.hook_all_methods(target.resolve(), target.name, **kwargs)
+            elif isinstance(target, ConstructorRef) and target.all_overloads:
+                self.hook_all_constructors(target.resolve(), **kwargs)
+            else:
+                self.hook_method(target.resolve(), **kwargs)
+
+    def _xposed_callback(self, state: XposedState) -> Callable[[Any], None]:
+        def callback(param: Any) -> None:
+            if state.disabled:
+                return
+            state.calls += 1
+            call = Call(self, state.info.target, state.info.phase, param)
+            try:
+                value = state.function(call)
+                if state.info.phase is XposedPhase.REPLACE:
+                    # ой ну похуй раз сюда дошли то не упало давай ебнем вот так
+                    # выше setResult не тащить блять там питон еще может сделать сальто
+                    param.setResult(value)
+            except Exception as error:
+                self.tralaleloTralala(state, error, "Xposed")
+                return
+            # три ошибки именно подряд
+            # одна удача и счетчик снова ноль
+            # не надо казнить живой хук за то что он неделю назад чихнул
+            # у нас не сикс севен суд
+            state.errors = 0
+            state.last_error = None
+
+        return callback
+
+    def _call_integration(self, state: IntegrationState, event: Event) -> Any:
+        if state.disabled:
+            return None
+        state.calls += 1
+        try:
+            value = state.function(event)
+        except Exception as error:
+            self.tralaleloTralala(state, error, "integration")
+            return None
+        state.errors = 0
+        state.last_error = None
+        return value
+
+    def _run_lifecycle(self, kind: HookKind, *, strict: bool) -> None:
+        event = Event(self, kind.value)
+        for state in self._states(kind):
+            try:
+                self._call(state, event, raise_errors=strict)
+            except Exception as error:
+                if strict:
+                    # load упал значит весь плагин упал зеленую лампу рисовать не буду
+                    raise HandlerError(
+                        f"lifecycle handler {state.name} failed: {error}",
+                        details={"handler": state.name, "kind": kind.value},
+                    ) from error
+
+    def _run_matching(self, kind: HookKind, name: str, event: Event) -> Decision[Any]:
+        result: Decision[Any] = keep()
+        for state in self._states(kind, name):
+            decision = self._call(state, event)
+            if decision.action is Action.CANCEL:
+                return decision
+            if decision.action in {Action.CHANGE, Action.CHANGE_FINAL}:
+                result = decision
+                # че вернули то дальше и поехало
+                # а то цепочка есть но каждый живет в своей вселенной
+                # чисто митинг архитекторов
+                self._put_changed_value(event, decision.value)
+            if decision.action is Action.CHANGE_FINAL:
+                return decision
+        return result
+
+    def _call(
+        self,
+        state: HandlerState,
+        event: Event,
+        *,
+        raise_errors: bool = False,
+    ) -> Decision[Any]:
+        if state.disabled:
+            return keep()
+        state.calls += 1
+        try:
+            value = state.function(event)
+            if value is not None and not isinstance(value, Decision):
+                raise TypeError(
+                    f"handler returned {type(value).__name__}, expected Decision or None"
+                )
+        except Exception as error:
+            self.tralaleloTralala(state, error)
+            if raise_errors:
+                raise
+            return keep()
+        state.errors = 0
+        state.last_error = None
+        return value or keep()
+
+    def _states(self, kind: HookKind, name: str | None = None) -> Iterable[HandlerState]:
+        for state in self._nover_handlers:
+            info = state.info
+            if info.kind is not kind:
+                continue
+            if kind is HookKind.APP and info.app_event != name:
+                continue
+            if info.names and name is not None:
+                matched = any(
+                    item in name if info.match_substring else item == name for item in info.names
+                )
+                if not matched:
+                    continue
+            yield state
+
+    @staticmethod
+    def _put_changed_value(event: Event, value: Any) -> None:
+        # эти бля события каждый раз прячут данные в новом поле
+        # ща найдем куда они их на этот раз засунули
+        # тралалеро полеро
+        for field in ("request", "response", "update", "updates", "params"):
+            if hasattr(event, field):
+                setattr(event, field, value)
+                return
+
+    @staticmethod
+    def _host_result(decision: Decision[Any], field: str) -> HostHookResult:
+        # enum хоста наружу не пущу потом опять андроид для запуска теста подключать
+        strategies = {
+            Action.KEEP: HostHookStrategy.DEFAULT,
+            Action.CANCEL: HostHookStrategy.CANCEL,
+            Action.CHANGE: HostHookStrategy.MODIFY,
+            Action.CHANGE_FINAL: HostHookStrategy.MODIFY_FINAL,
+        }
+        result = HostHookResult(strategy=strategies[decision.action])
+        if decision.action in {Action.CHANGE, Action.CHANGE_FINAL}:
+            setattr(result, field, decision.value)
+        return result
