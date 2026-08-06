@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes will be documented here. The format follows Keep a Changelog where practical.
+
+## 0.1.0 - preview
+
+### Added
+
+- Declarative lifecycle, request, response, update, update-container and send hooks.
+- Typed `Decision` contract with keep, cancel, change and change-final strategies.
+- Consecutive-error isolation and per-handler diagnostics.
+- Lazy Java reflection references and safe Xposed before, after and replace decorators.
+- Account-bound client facade with SDK feature gates.
+- Typed settings descriptors and desktop setting rows.
+- Declarative menu, intent and file-open integrations.
+- Bulletin, clipboard, UI-thread and dialog facade.
+- JSON state stores with atomic desktop writes and broken-state backup.
+- Named once, delayed and repeating background tasks with unload cleanup.
+- Desktop plugin and Xposed test harness.
+- Project generator, static checker, vendor tree, deterministic zip and single-file bundle.
+- ADB forwarding and ExteraGram development-server client.
+- Russian guides, English API reference and complete examples.
