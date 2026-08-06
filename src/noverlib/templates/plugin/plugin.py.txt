@@ -1,0 +1,36 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+__id__ = "{{PLUGIN_ID}}"
+__name__ = "{{PLUGIN_NAME}}"
+__description__ = "A plugin built with NoverLib"
+__author__ = "{{PLUGIN_AUTHOR}}"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+__requirements__: list[str] = []
+
+# соседний vendor сам в путь не попадет система пошла нахуй с телепатией
+# один раз добавил и живем
+vendor = Path(__file__).with_name("_vendor")
+if vendor.is_dir() and str(vendor) not in sys.path:
+    sys.path.insert(0, str(vendor))
+
+from noverlib import Event, Header, NoverPlugin, Settings, Switch, on
+
+
+class PluginSettings(Settings):
+    title = Header("{{PLUGIN_NAME}}")
+    enabled = Switch("Enable plugin", default=True)
+
+
+class {{PLUGIN_CLASS}}(NoverPlugin):
+    settings_type = PluginSettings
+
+    @on.load
+    def load(self, event: Event) -> None:
+        del event
+        self.log("{{PLUGIN_NAME}} loaded")

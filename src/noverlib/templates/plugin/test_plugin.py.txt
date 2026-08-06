@@ -1,0 +1,10 @@
+from pathlib import Path
+
+from noverlib.project import check_project
+
+
+def test_plugin_contract() -> None:
+    project = Path(__file__).parents[1]
+    report = check_project(project)
+
+    assert report.ok, report.errors
