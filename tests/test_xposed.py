@@ -1,0 +1,118 @@
+from importlib import import_module
+from typing import Any
+
+import pytest
+
+from noverlib import NoverPlugin, java, xposed
+from noverlib.errors import FindError
+from noverlib.xposed import FieldRef
+
+xposed_module = import_module("noverlib.xposed")
+
+
+class FakeMember:
+    def __init__(self) -> None:
+        self.accessible = False
+
+    def setAccessible(self, value: bool) -> None:
+        self.accessible = value
+
+
+class FakeClass:
+    def __init__(self) -> None:
+        self.method = FakeMember()
+        self.constructor = FakeMember()
+
+    def getDeclaredMethod(self, name: str, *args: Any) -> FakeMember:
+        if name != "work" or args:
+            raise LookupError(name)
+        return self.method
+
+    def getDeclaredConstructor(self, *args: Any) -> FakeMember:
+        if args:
+            raise LookupError(args)
+        return self.constructor
+
+
+class FakeParam:
+    def __init__(self, value: Any = "old") -> None:
+        self.args = [value]
+        self.thisObject = object()
+        self.method = object()
+        self._result: Any = None
+        self.was_set = False
+
+    def getResult(self) -> Any:
+        return self._result
+
+    def setResult(self, value: Any) -> None:
+        self._result = value
+        self.was_set = True
+
+
+def test_lazy_method_is_resolved_only_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeClass()
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: fake)
+
+    member = java.class_("demo.Work").method("work").resolve()
+
+    assert member is fake.method
+    assert member.accessible is True
+
+
+def test_missing_method_has_actionable_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: FakeClass())
+
+    with pytest.raises(FindError, match=r"demo\.Work\.missing"):
+        java.class_("demo.Work").method("missing").resolve()
+
+
+def test_replace_failure_keeps_original_method_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: FakeClass())
+    target = java.class_("demo.Work").method("work")
+
+    class Plugin(NoverPlugin):
+        @xposed.replace(target)
+        def replace_work(self, call: Any) -> str:
+            del call
+            raise RuntimeError("no replacement today")
+
+    plugin = Plugin()
+    plugin.on_plugin_load()
+    callback = plugin._desktop_xposed[0]["before"]
+    param = FakeParam()
+    callback(param)
+
+    assert param.was_set is False
+
+
+def test_replace_sets_result_after_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: FakeClass())
+    target = java.class_("demo.Work").method("work")
+
+    class Plugin(NoverPlugin):
+        @xposed.replace(target)
+        def replace_work(self, call: Any) -> str:
+            del call
+            return "new"
+
+    plugin = Plugin()
+    plugin.on_plugin_load()
+    param = FakeParam()
+    plugin._desktop_xposed[0]["before"](param)
+
+    assert param.getResult() == "new"
+
+
+def test_instance_field_requires_an_object() -> None:
+    field = FieldRef(java.class_("demo.Work"), "value")
+
+    with pytest.raises(ValueError, match="instance"):
+        field.get()
+
+
+def test_constructor_cannot_be_replaced() -> None:
+    target = java.class_("demo.Work").constructor()
+
+    with pytest.raises(ValueError, match="cannot be replaced"):
+        xposed.replace(target)
