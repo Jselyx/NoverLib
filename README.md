@@ -107,6 +107,7 @@ manual or custom multi-file deployment.
 
 - [Русский быстрый старт](docs/ru/quick-start.md)
 - [Высокоуровневые хуки](docs/ru/hooks.md)
+- [Группы, условия, лимиты и диагностика](docs/ru/control.md)
 - [Xposed и reflection](docs/ru/xposed.md)
 - [Меню, intents, файлы, настройки и UI](docs/ru/integrations.md)
 - [Состояние, задачи и тесты](docs/ru/state-tasks-testing.md)
