@@ -18,6 +18,7 @@ from noverlib.contracts import (
     change_final,
     keep,
 )
+from noverlib.control import hook_group
 from noverlib.decorators import on
 from noverlib.dev_server import DevServerClient
 from noverlib.errors import (
@@ -40,7 +41,7 @@ from noverlib.integrations import (
     intent,
     menu,
 )
-from noverlib.plugin import HandlerStatus, NoverPlugin
+from noverlib.plugin import HandlerStatus, HookGroupStatus, NoverPlugin
 from noverlib.settings import Divider, EditText, Header, Input, Selector, Settings, Switch, Text
 from noverlib.storage import ExteraFileBackend, FileBackend, MemoryBackend, StateStore
 from noverlib.tasks import TaskGroup, TaskKind, TaskStatus
@@ -76,6 +77,7 @@ __all__ = [
     "HandlerError",
     "HandlerStatus",
     "Header",
+    "HookGroupStatus",
     "HostInfo",
     "Input",
     "IntentEvent",
@@ -111,6 +113,7 @@ __all__ = [
     "change",
     "change_final",
     "files",
+    "hook_group",
     "intent",
     "java",
     "keep",

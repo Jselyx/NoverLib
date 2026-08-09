@@ -30,6 +30,7 @@ from noverlib.contracts import (
     UpdatesEvent,
     keep,
 )
+from noverlib.control import HookControl, get_hook_control, normalize_group
 from noverlib.decorators import HandlerInfo, HookKind, get_handler_info
 from noverlib.errors import ConfigError, HandlerError, RegisterError
 from noverlib.integrations import (
@@ -78,8 +79,10 @@ class HandlerState:
     name: str
     info: HandlerInfo
     function: Callable[[Event], Decision[Any] | None]
+    control: HookControl
     errors: int = 0
     calls: int = 0
+    skipped: int = 0
     disabled: bool = False
     last_error: str | None = None
 
@@ -94,6 +97,23 @@ class HandlerStatus:
     errors: int
     disabled: bool
     last_error: str | None
+    group: str = "default"
+    group_enabled: bool = True
+    skipped: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class HookGroupStatus:
+    """Diagnostics snapshot for one runtime hook group."""
+
+    name: str
+    enabled: bool
+    handlers: int
+    active_handlers: int
+    disabled_handlers: int
+    calls: int
+    errors: int
+    skipped: int
 
 
 @dataclass(slots=True)
@@ -101,8 +121,10 @@ class XposedState:
     name: str
     info: XposedInfo
     function: Callable[[Call], Any]
+    control: HookControl
     errors: int = 0
     calls: int = 0
+    skipped: int = 0
     disabled: bool = False
     last_error: str | None = None
 
@@ -112,8 +134,10 @@ class IntegrationState:
     name: str
     info: IntegrationInfo
     function: Callable[[Any], Any]
+    control: HookControl
     errors: int = 0
     calls: int = 0
+    skipped: int = 0
     disabled: bool = False
     last_error: str | None = None
 
@@ -141,6 +165,7 @@ class NoverPlugin(HostBasePlugin):
 
     def __init__(self) -> None:
         super().__init__()
+        self._nover_disabled_groups: set[str] = set()
         self.settings = self.settings_type(self)
         self._nover_handlers = self._find_handlers()
         self._nover_xposed = self._find_xposed()
@@ -220,6 +245,9 @@ class NoverPlugin(HostBasePlugin):
                     state.errors,
                     state.disabled,
                     state.last_error,
+                    state.control.group,
+                    state.control.group not in self._nover_disabled_groups,
+                    state.skipped,
                 )
                 for state in self._nover_handlers
             )
@@ -231,6 +259,9 @@ class NoverPlugin(HostBasePlugin):
                     state.errors,
                     state.disabled,
                     state.last_error,
+                    state.control.group,
+                    state.control.group not in self._nover_disabled_groups,
+                    state.skipped,
                 )
                 for state in self._nover_xposed
             )
@@ -242,10 +273,72 @@ class NoverPlugin(HostBasePlugin):
                     state.errors,
                     state.disabled,
                     state.last_error,
+                    state.control.group,
+                    state.control.group not in self._nover_disabled_groups,
+                    state.skipped,
                 )
                 for state in self._nover_integrations
             )
         )
+
+    def group_status(self, name: str | None = None) -> tuple[HookGroupStatus, ...]:
+        """Return diagnostics for every group or one selected group."""
+
+        selected = normalize_group(name) if name is not None else None
+        groups: dict[str, list[RuntimeState]] = {}
+        for state in self._all_states():
+            groups.setdefault(state.control.group, []).append(state)
+        if selected is not None and selected not in groups:
+            return ()
+        names = (selected,) if selected is not None else tuple(sorted(groups))
+        result: list[HookGroupStatus] = []
+        for group_name in names:
+            states = groups[group_name]
+            enabled = group_name not in self._nover_disabled_groups
+            result.append(
+                HookGroupStatus(
+                    name=group_name,
+                    enabled=enabled,
+                    handlers=len(states),
+                    active_handlers=sum(not state.disabled for state in states) if enabled else 0,
+                    disabled_handlers=sum(state.disabled for state in states),
+                    calls=sum(state.calls for state in states),
+                    errors=sum(state.errors for state in states),
+                    skipped=sum(state.skipped for state in states),
+                )
+            )
+        return tuple(result)
+
+    def disable_group(self, name: str) -> bool:
+        """Pause one known hook group without changing individual handler state."""
+
+        group = normalize_group(name)
+        if group not in {state.control.group for state in self._all_states()}:
+            return False
+        if group in self._nover_disabled_groups:
+            return False
+        # группа ушла на паузу сезона а не умерла
+        # личные трагедии обработчиков сценаристы уже записали их не переписываем
+        self._nover_disabled_groups.add(group)
+        return True
+
+    def enable_group(self, name: str, *, reset_handlers: bool = False) -> bool:
+        """Resume a group and optionally reset its individually disabled handlers."""
+
+        group = normalize_group(name)
+        states = tuple(state for state in self._all_states() if state.control.group == group)
+        if not states:
+            return False
+        changed = group in self._nover_disabled_groups
+        self._nover_disabled_groups.discard(group)
+        if reset_handlers:
+            for state in states:
+                if state.disabled or state.errors or state.last_error is not None:
+                    state.disabled = False
+                    state.errors = 0
+                    state.last_error = None
+                    changed = True
+        return changed
 
     def account(self, account: int | None = None) -> Client:
         """Return an account-bound client; requires SDK 1.4.5+."""
@@ -338,7 +431,7 @@ class NoverPlugin(HostBasePlugin):
                 seen_names.add(name)
                 bound = getattr(self, name)
                 for info in get_handler_info(member):
-                    states.append(HandlerState(name, info, bound))
+                    states.append(HandlerState(name, info, bound, get_hook_control(member)))
         return sorted(states, key=lambda state: state.info.priority, reverse=True)
 
     def _register_host_hooks(self) -> None:
@@ -377,7 +470,7 @@ class NoverPlugin(HostBasePlugin):
                 seen_names.add(name)
                 bound = getattr(self, name)
                 for info in get_xposed_info(member):
-                    states.append(XposedState(name, info, bound))
+                    states.append(XposedState(name, info, bound, get_hook_control(member)))
         return sorted(states, key=lambda state: state.info.priority, reverse=True)
 
     def _find_integrations(self) -> list[IntegrationState]:
@@ -392,7 +485,7 @@ class NoverPlugin(HostBasePlugin):
                 seen_names.add(name)
                 bound = getattr(self, name)
                 for info in get_integration_info(member):
-                    states.append(IntegrationState(name, info, bound))
+                    states.append(IntegrationState(name, info, bound, get_hook_control(member)))
         return states
 
     def _register_integrations(self) -> None:
@@ -509,7 +602,7 @@ class NoverPlugin(HostBasePlugin):
 
     def _xposed_callback(self, state: XposedState) -> Callable[[Any], None]:
         def callback(param: Any) -> None:
-            if state.disabled:
+            if not self._state_enabled(state):
                 return
             state.calls += 1
             call = Call(self, state.info.target, state.info.phase, param)
@@ -532,7 +625,7 @@ class NoverPlugin(HostBasePlugin):
         return callback
 
     def _call_integration(self, state: IntegrationState, event: Event) -> Any:
-        if state.disabled:
+        if not self._state_enabled(state):
             return None
         state.calls += 1
         try:
@@ -580,7 +673,7 @@ class NoverPlugin(HostBasePlugin):
         *,
         raise_errors: bool = False,
     ) -> Decision[Any]:
-        if state.disabled:
+        if not self._state_enabled(state):
             return keep()
         state.calls += 1
         try:
@@ -597,6 +690,15 @@ class NoverPlugin(HostBasePlugin):
         state.errors = 0
         state.last_error = None
         return value or keep()
+
+    def _all_states(self) -> tuple[RuntimeState, ...]:
+        return (*self._nover_handlers, *self._nover_xposed, *self._nover_integrations)
+
+    def _state_enabled(self, state: RuntimeState) -> bool:
+        if state.disabled or state.control.group in self._nover_disabled_groups:
+            state.skipped += 1
+            return False
+        return True
 
     def _states(self, kind: HookKind, name: str | None = None) -> Iterable[HandlerState]:
         for state in self._nover_handlers:
