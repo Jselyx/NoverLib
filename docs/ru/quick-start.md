@@ -143,6 +143,7 @@ CLI сам создаёт `adb forward tcp:42690 tcp:42690`, собирает si
 ## Куда идти дальше
 
 - [Высокоуровневые хуки](hooks.md)
+- [Группы, условия, лимиты и диагностика](control.md)
 - [Xposed и reflection](xposed.md)
 - [Интеграции и UI](integrations.md)
 - [Состояние, задачи и тестирование](state-tasks-testing.md)

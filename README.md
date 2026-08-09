@@ -64,17 +64,21 @@ load, and the host removes Xposed registrations during unload.
 from noverlib import (
     NoverPlugin,
     files,
+    hook_group,
     intent,
     java,
     menu,
     on,
+    run_if,
+    time_limit,
     ui,
     xposed,
 )
 ```
 
 - `on`: lifecycle, app, request, response, update, update-container and outgoing-send hooks.
-- `java`: lazy class, method, constructor and field references.
+- `hook_group`, `run_if`, `time_limit`: shared grouping, conditions and performance budgets.
+- `java`: lazy class, method, constructor and field references with version fallbacks.
 - `xposed`: `before`, `after` and safe `replace` decorators.
 - `menu`, `intent`, `files`: declarative host integrations.
 - `Settings`: typed descriptors rendered into native ExteraGram settings rows.
@@ -87,6 +91,10 @@ from noverlib import (
 Every runtime handler is isolated from unrelated handlers. It is disabled after three consecutive
 errors by default, and a successful call resets its counter. Broken `@on.load` handlers and missing
 declared SDK features reject plugin load because continuing would leave partial initialization.
+
+Runtime groups can be paused and resumed without rebuilding registrations. `plugin.status()`
+returns one immutable snapshot with handler errors, skips, timing and per-group aggregates for a
+settings page, debug report or desktop test.
 
 ## Build and phone workflow
 
