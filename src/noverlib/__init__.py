@@ -18,7 +18,7 @@ from noverlib.contracts import (
     change_final,
     keep,
 )
-from noverlib.control import hook_group
+from noverlib.control import hook_group, run_if
 from noverlib.decorators import on
 from noverlib.dev_server import DevServerClient
 from noverlib.errors import (
@@ -119,6 +119,7 @@ __all__ = [
     "keep",
     "menu",
     "on",
+    "run_if",
     "ui",
     "xposed",
 ]

@@ -602,10 +602,10 @@ class NoverPlugin(HostBasePlugin):
 
     def _xposed_callback(self, state: XposedState) -> Callable[[Any], None]:
         def callback(param: Any) -> None:
-            if not self._state_enabled(state):
+            call = Call(self, state.info.target, state.info.phase, param)
+            if not self._state_ready(state, call):
                 return
             state.calls += 1
-            call = Call(self, state.info.target, state.info.phase, param)
             try:
                 value = state.function(call)
                 if state.info.phase is XposedPhase.REPLACE:
@@ -625,7 +625,7 @@ class NoverPlugin(HostBasePlugin):
         return callback
 
     def _call_integration(self, state: IntegrationState, event: Event) -> Any:
-        if not self._state_enabled(state):
+        if not self._state_ready(state, event):
             return None
         state.calls += 1
         try:
@@ -673,7 +673,7 @@ class NoverPlugin(HostBasePlugin):
         *,
         raise_errors: bool = False,
     ) -> Decision[Any]:
-        if not self._state_enabled(state):
+        if not self._state_ready(state, event):
             return keep()
         state.calls += 1
         try:
@@ -694,9 +694,21 @@ class NoverPlugin(HostBasePlugin):
     def _all_states(self) -> tuple[RuntimeState, ...]:
         return (*self._nover_handlers, *self._nover_xposed, *self._nover_integrations)
 
-    def _state_enabled(self, state: RuntimeState) -> bool:
+    def _state_ready(self, state: RuntimeState, value: Any) -> bool:
         if state.disabled or state.control.group in self._nover_disabled_groups:
             state.skipped += 1
+            return False
+        try:
+            if not all(check(value) for check in state.control.checks):
+                # обработчик в этой серии не появился
+                # сюжет просто сегодня не про него драму из false не делаем
+                state.skipped += 1
+                return False
+        except Exception as error:
+            # условие должно было решить кто выходит в кадр
+            # само упало и теперь город в котором bool нет ищет убийцу
+            state.skipped += 1
+            self.tralaleloTralala(state, error, "condition")
             return False
         return True
 
