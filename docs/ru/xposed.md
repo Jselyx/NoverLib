@@ -29,6 +29,51 @@ static_field = ActionBar.field("someStaticValue", static=True)
 Поддерживаются primitive names: `boolean`, `byte`, `char`, `short`, `int`, `long`, `float` и
 `double`.
 
+## Запасные цели для разных версий
+
+Если класс только переезжал между пакетами, перечисли его известные имена:
+
+```python
+ActionBar = java.class_any(
+    "org.telegram.ui.ActionBar.ActionBar",
+    "org.telegram.ui.Components.ActionBar",
+)
+```
+
+`class_any` лениво проверяет имена по порядку и возвращает первый существующий класс. Дубликаты
+удаляются с сохранением порядка.
+
+Для переименованного метода или изменённой сигнатуры используй `first_method`:
+
+```python
+set_title = java.first_method(
+    ActionBar.method("setTitle", "java.lang.CharSequence"),
+    ActionBar.method("setTitle", "java.lang.String"),
+    ActionBar.method("setActionBarTitle", "java.lang.CharSequence"),
+)
+```
+
+Каждый кандидат должен быть точным `MethodRef`. `all_methods(...)` здесь запрещён, потому что он
+не задаёт одну проверяемую сигнатуру.
+
+Если между версиями менялся и класс, и метод, перечисли полные пары:
+
+```python
+NewTarget = java.class_("example.new.Target")
+OldTarget = java.class_("example.old.Target")
+
+run = java.first_method(
+    NewTarget.method("run", "int"),
+    OldTarget.method("start", "int"),
+)
+```
+
+Это отличается от `class_any`: существование первого класса ещё не гарантирует существование
+нужного метода в нём. `first_method` проверяет всю пару класс, имя и сигнатура.
+
+Если ни один вариант не найден, `FindError.details` содержит все проверенные цели и ошибки. Хук
+не регистрируется вместо случайного подключения к похожему overload.
+
 ## Before hook
 
 ```python

@@ -21,7 +21,11 @@ Instance methods:
 - `account(account: int | None = None) -> Client`
 - `state(name="state", defaults=None) -> StateStore`
 - `handler_status() -> tuple[HandlerStatus, ...]`
+- `group_status(name=None) -> tuple[HookGroupStatus, ...]`
+- `status() -> PluginStatus`
 - `enable_handler(name: str) -> bool`
+- `disable_group(name: str) -> bool`
+- `enable_group(name: str, reset_handlers=False) -> bool`
 
 Reserved host callbacks cannot be overridden. Use decorators instead.
 
@@ -44,9 +48,31 @@ Events: `Event`, `AppEvent`, `RequestEvent`, `ResponseEvent`, `UpdateEvent`, `Up
 Decisions: `keep()`, `cancel(reason=None)`, `change(value)`, `change_final(value)`. The same methods
 are available on every event.
 
+## Runtime controls
+
+Control decorators apply to high-level, Xposed, menu, intent and file handlers:
+
+- `@hook_group(name)` assigns every registration on the function to one runtime group.
+- `@run_if(check)` skips the handler when `check(event_or_call)` is false.
+- `@time_limit(milliseconds, max_slow=3)` disables the handler after consecutive slow calls.
+
+False conditions increment `skipped` without counting as calls or errors. Condition exceptions use
+the handler's regular error isolation. A time limit measures completed calls; it does not interrupt
+the running thread.
+
+`HandlerStatus` exposes group state, calls, errors, skips, last and maximum duration, slow calls and
+the configured budget. `HookGroupStatus` aggregates those values. `PluginStatus` combines the
+loaded flag, every handler and every group into one immutable diagnostics snapshot.
+
 ## Xposed and reflection
 
 `java.class_(qualified_name) -> ClassRef`.
+
+Compatibility helpers:
+
+- `java.class_any(*qualified_names) -> ClassCandidates` resolves the first existing class.
+- `java.first_method(*exact_methods) -> MethodCandidates` resolves the first complete method
+  target whose class, name and signature exist.
 
 `ClassRef` methods:
 
@@ -56,6 +82,9 @@ are available on every event.
 - `constructor(*argument_types) -> ConstructorRef`
 - `all_constructors() -> ConstructorRef`
 - `field(name, static=False) -> FieldRef`
+
+`ClassCandidates` exposes the same member-building methods as `ClassRef`. `MethodCandidates`
+accepts exact `MethodRef` values only; all-overload references are rejected.
 
 Decorators:
 
