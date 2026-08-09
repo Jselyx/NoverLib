@@ -47,13 +47,24 @@ from noverlib.storage import ExteraFileBackend, FileBackend, MemoryBackend, Stat
 from noverlib.tasks import TaskGroup, TaskKind, TaskStatus
 from noverlib.testing import FakeXposedParam, PluginHarness, XposedRun
 from noverlib.ui import Dialog, DialogButton, Ui, UiAction, ui
-from noverlib.xposed import Call, ClassRef, ConstructorRef, FieldRef, MethodRef, java, xposed
+from noverlib.xposed import (
+    Call,
+    ClassCandidates,
+    ClassRef,
+    ConstructorRef,
+    FieldRef,
+    MethodCandidates,
+    MethodRef,
+    java,
+    xposed,
+)
 
 __all__ = [
     "HOST",
     "Action",
     "AppEvent",
     "Call",
+    "ClassCandidates",
     "ClassRef",
     "Client",
     "ConfigError",
@@ -84,6 +95,7 @@ __all__ = [
     "MemoryBackend",
     "MenuClick",
     "MenuPlace",
+    "MethodCandidates",
     "MethodRef",
     "NoverError",
     "NoverPlugin",

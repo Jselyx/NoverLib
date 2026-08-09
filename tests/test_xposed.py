@@ -116,3 +116,69 @@ def test_constructor_cannot_be_replaced() -> None:
 
     with pytest.raises(ValueError, match="cannot be replaced"):
         xposed.replace(target)
+
+
+def test_class_any_uses_first_class_available_in_this_app_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeClass()
+
+    def find(name: str) -> FakeClass:
+        if name == "demo.NewWork":
+            raise FindError("new class is absent")
+        return fake
+
+    monkeypatch.setattr(xposed_module, "find_class", find)
+
+    member = java.class_any("demo.NewWork", "demo.OldWork").method("work").resolve()
+
+    assert member is fake.method
+    assert member.accessible is True
+
+
+def test_first_method_uses_fallback_name_or_signature(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeClass()
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: fake)
+    owner = java.class_("demo.Work")
+    target = java.first_method(owner.method("renamed"), owner.method("work"))
+
+    member = target.resolve()
+
+    assert member is fake.method
+
+
+def test_first_method_registers_as_regular_xposed_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeClass()
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: fake)
+    owner = java.class_("demo.Work")
+    target = java.first_method(owner.method("renamed"), owner.method("work"))
+
+    class Plugin(NoverPlugin):
+        @xposed.before(target)
+        def see_work(self, call: Any) -> None:
+            del call
+
+    plugin = Plugin()
+    plugin.on_plugin_load()
+
+    assert plugin._desktop_xposed[0]["member"] is fake.method
+
+
+def test_method_candidates_report_every_failed_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: FakeClass())
+    owner = java.class_("demo.Work")
+    target = java.first_method(owner.method("one"), owner.method("two"))
+
+    with pytest.raises(FindError, match="none of the Java methods") as caught:
+        target.resolve()
+
+    assert caught.value.details["methods"] == "demo.Work.one | demo.Work.two"
+
+
+def test_first_method_rejects_all_overloads_target() -> None:
+    owner = java.class_("demo.Work")
+
+    with pytest.raises(ValueError, match="exact methods"):
+        java.first_method(owner.all_methods("work"))

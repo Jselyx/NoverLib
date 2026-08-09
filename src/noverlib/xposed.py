@@ -82,10 +82,56 @@ class ClassRef:
 
 
 @dataclass(frozen=True, slots=True)
+class ClassCandidates:
+    """Lazy Java class reference resolved from the first available name."""
+
+    names: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        normalized = tuple(dict.fromkeys(name.strip() for name in self.names))
+        if not normalized or any(not name for name in normalized):
+            raise ValueError("class_any needs at least one non-empty Java class name")
+        object.__setattr__(self, "names", normalized)
+
+    @property
+    def name(self) -> str:
+        return " | ".join(self.names)
+
+    def resolve(self) -> Any:
+        errors: list[str] = []
+        for name in self.names:
+            try:
+                return find_class(name)
+            except FindError as error:
+                errors.append(str(error))
+        # первый класс исчез из города
+        # второй таймлайн хотя бы не просит меня снова вычислять учителя
+        raise FindError(
+            f"none of the Java classes were found: {self.name}",
+            details={"classes": self.names, "errors": errors},
+        )
+
+    def method(self, name: str, *args: str | Any) -> MethodRef:
+        return MethodRef(self, name, args)
+
+    def all_methods(self, name: str) -> MethodRef:
+        return MethodRef(self, name, all_overloads=True)
+
+    def constructor(self, *args: str | Any) -> ConstructorRef:
+        return ConstructorRef(self, args)
+
+    def all_constructors(self) -> ConstructorRef:
+        return ConstructorRef(self, all_overloads=True)
+
+    def field(self, name: str, *, static: bool = False) -> FieldRef:
+        return FieldRef(self, name, static)
+
+
+@dataclass(frozen=True, slots=True)
 class MethodRef:
     """One reflected method or every overload with the same name."""
 
-    owner: ClassRef
+    owner: ClassRef | ClassCandidates
     name: str
     args: tuple[str | Any, ...] = ()
     all_overloads: bool = False
@@ -111,10 +157,43 @@ class MethodRef:
 
 
 @dataclass(frozen=True, slots=True)
+class MethodCandidates:
+    """Exact Java methods tried in order until one signature resolves."""
+
+    candidates: tuple[MethodRef, ...]
+
+    def __post_init__(self) -> None:
+        if not self.candidates:
+            raise ValueError("first_method needs at least one method")
+        if any(candidate.all_overloads for candidate in self.candidates):
+            raise ValueError("first_method accepts exact methods only")
+
+    @property
+    def name(self) -> str:
+        return " | ".join(
+            f"{candidate.owner.name}.{candidate.name}" for candidate in self.candidates
+        )
+
+    def resolve(self) -> Any:
+        errors: list[str] = []
+        for candidate in self.candidates:
+            try:
+                return candidate.resolve()
+            except FindError as error:
+                errors.append(str(error))
+        # каждый кандидат орет что именно он каноничная сигнатура
+        # как концовки франкса ток тут запасную мне все таки дали
+        raise FindError(
+            f"none of the Java methods were found: {self.name}",
+            details={"methods": self.name, "errors": errors},
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ConstructorRef:
     """One reflected constructor or every constructor on a class."""
 
-    owner: ClassRef
+    owner: ClassRef | ClassCandidates
     args: tuple[str | Any, ...] = ()
     all_overloads: bool = False
 
@@ -139,7 +218,7 @@ class ConstructorRef:
 class FieldRef:
     """Private instance or static Java field."""
 
-    owner: ClassRef
+    owner: ClassRef | ClassCandidates
     name: str
     static: bool = False
 
@@ -181,7 +260,7 @@ class XposedPhase(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class XposedInfo:
-    target: MethodRef | ConstructorRef
+    target: MethodRef | MethodCandidates | ConstructorRef
     phase: XposedPhase
     priority: int = 0
     filters: tuple[Any, ...] = field(default_factory=tuple)
@@ -200,7 +279,7 @@ class Call:
     """Friendly wrapper around XC_MethodHook.MethodHookParam."""
 
     plugin: Any
-    target: MethodRef | ConstructorRef
+    target: MethodRef | MethodCandidates | ConstructorRef
     phase: XposedPhase
     param: Any
 
@@ -249,7 +328,7 @@ def _add_info(function: F, info: XposedInfo) -> F:
 class _Xposed:
     def before(
         self,
-        target: MethodRef | ConstructorRef,
+        target: MethodRef | MethodCandidates | ConstructorRef,
         *,
         priority: int = 0,
         filters: tuple[Any, ...] = (),
@@ -259,7 +338,7 @@ class _Xposed:
 
     def after(
         self,
-        target: MethodRef | ConstructorRef,
+        target: MethodRef | MethodCandidates | ConstructorRef,
         *,
         priority: int = 0,
         filters: tuple[Any, ...] = (),
@@ -269,7 +348,7 @@ class _Xposed:
 
     def replace(
         self,
-        target: MethodRef | ConstructorRef,
+        target: MethodRef | MethodCandidates | ConstructorRef,
         *,
         priority: int = 0,
         filters: tuple[Any, ...] = (),
@@ -279,7 +358,7 @@ class _Xposed:
 
     @staticmethod
     def _decorate(
-        target: MethodRef | ConstructorRef,
+        target: MethodRef | MethodCandidates | ConstructorRef,
         phase: XposedPhase,
         priority: int,
         filters: tuple[Any, ...],
@@ -293,6 +372,12 @@ class _Xposed:
 class _Java:
     def class_(self, name: str) -> ClassRef:
         return ClassRef(name)
+
+    def class_any(self, *names: str) -> ClassCandidates:
+        return ClassCandidates(tuple(names))
+
+    def first_method(self, *methods: MethodRef) -> MethodCandidates:
+        return MethodCandidates(tuple(methods))
 
 
 xposed = _Xposed()
