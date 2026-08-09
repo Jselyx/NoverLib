@@ -18,7 +18,7 @@ from noverlib.contracts import (
     change_final,
     keep,
 )
-from noverlib.control import hook_group, run_if
+from noverlib.control import hook_group, run_if, time_limit
 from noverlib.decorators import on
 from noverlib.dev_server import DevServerClient
 from noverlib.errors import (
@@ -41,7 +41,7 @@ from noverlib.integrations import (
     intent,
     menu,
 )
-from noverlib.plugin import HandlerStatus, HookGroupStatus, NoverPlugin
+from noverlib.plugin import HandlerStatus, HookGroupStatus, NoverPlugin, PluginStatus
 from noverlib.settings import Divider, EditText, Header, Input, Selector, Settings, Switch, Text
 from noverlib.storage import ExteraFileBackend, FileBackend, MemoryBackend, StateStore
 from noverlib.tasks import TaskGroup, TaskKind, TaskStatus
@@ -88,6 +88,7 @@ __all__ = [
     "NoverError",
     "NoverPlugin",
     "PluginHarness",
+    "PluginStatus",
     "RegisterError",
     "RequestEvent",
     "ResponseEvent",
@@ -120,6 +121,7 @@ __all__ = [
     "menu",
     "on",
     "run_if",
+    "time_limit",
     "ui",
     "xposed",
 ]

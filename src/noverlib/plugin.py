@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Any, ClassVar
 
 from noverlib._host import (
@@ -85,6 +86,10 @@ class HandlerState:
     skipped: int = 0
     disabled: bool = False
     last_error: str | None = None
+    last_ms: float = 0.0
+    max_ms: float = 0.0
+    slow_calls: int = 0
+    slow_streak: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +105,10 @@ class HandlerStatus:
     group: str = "default"
     group_enabled: bool = True
     skipped: int = 0
+    last_ms: float = 0.0
+    max_ms: float = 0.0
+    slow_calls: int = 0
+    time_limit_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +123,17 @@ class HookGroupStatus:
     calls: int
     errors: int
     skipped: int
+    slow_calls: int
+    max_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class PluginStatus:
+    """Complete immutable diagnostics for one plugin instance."""
+
+    loaded: bool
+    handlers: tuple[HandlerStatus, ...]
+    groups: tuple[HookGroupStatus, ...]
 
 
 @dataclass(slots=True)
@@ -127,6 +147,10 @@ class XposedState:
     skipped: int = 0
     disabled: bool = False
     last_error: str | None = None
+    last_ms: float = 0.0
+    max_ms: float = 0.0
+    slow_calls: int = 0
+    slow_streak: int = 0
 
 
 @dataclass(slots=True)
@@ -140,6 +164,10 @@ class IntegrationState:
     skipped: int = 0
     disabled: bool = False
     last_error: str | None = None
+    last_ms: float = 0.0
+    max_ms: float = 0.0
+    slow_calls: int = 0
+    slow_streak: int = 0
 
 
 RuntimeState = HandlerState | XposedState | IntegrationState
@@ -248,6 +276,10 @@ class NoverPlugin(HostBasePlugin):
                     state.control.group,
                     state.control.group not in self._nover_disabled_groups,
                     state.skipped,
+                    state.last_ms,
+                    state.max_ms,
+                    state.slow_calls,
+                    state.control.time_limit_ms,
                 )
                 for state in self._nover_handlers
             )
@@ -262,6 +294,10 @@ class NoverPlugin(HostBasePlugin):
                     state.control.group,
                     state.control.group not in self._nover_disabled_groups,
                     state.skipped,
+                    state.last_ms,
+                    state.max_ms,
+                    state.slow_calls,
+                    state.control.time_limit_ms,
                 )
                 for state in self._nover_xposed
             )
@@ -276,6 +312,10 @@ class NoverPlugin(HostBasePlugin):
                     state.control.group,
                     state.control.group not in self._nover_disabled_groups,
                     state.skipped,
+                    state.last_ms,
+                    state.max_ms,
+                    state.slow_calls,
+                    state.control.time_limit_ms,
                 )
                 for state in self._nover_integrations
             )
@@ -305,9 +345,18 @@ class NoverPlugin(HostBasePlugin):
                     calls=sum(state.calls for state in states),
                     errors=sum(state.errors for state in states),
                     skipped=sum(state.skipped for state in states),
+                    slow_calls=sum(state.slow_calls for state in states),
+                    max_ms=max((state.max_ms for state in states), default=0.0),
                 )
             )
         return tuple(result)
+
+    def status(self) -> PluginStatus:
+        """Return one immutable snapshot suitable for a diagnostics screen."""
+
+        # анко режим
+        # короткому все нормально она не поверит ей нужны группы ошибки и время
+        return PluginStatus(self._nover_loaded, self.handler_status(), self.group_status())
 
     def disable_group(self, name: str) -> bool:
         """Pause one known hook group without changing individual handler state."""
@@ -386,14 +435,14 @@ class NoverPlugin(HostBasePlugin):
                 changed = True
         return changed
 
-    def iduNahui(self, state: RuntimeState) -> None:
+    def iduNahui(self, state: RuntimeState, *, reason: str | None = None) -> None:
         # один уехал остальные стоят
         # весь плагин рубить из за одного гения это айпад кид архитектура
         state.disabled = True
-        self.log(
-            f"NoverLib disabled {state.name} after {state.errors} consecutive errors: "
-            f"{state.last_error}"
+        actual_reason = reason or (
+            f"after {state.errors} consecutive errors: {state.last_error}"
         )
+        self.log(f"NoverLib disabled {state.name} {actual_reason}")
 
     def tralaleloTralala(
         self,
@@ -606,6 +655,7 @@ class NoverPlugin(HostBasePlugin):
             if not self._state_ready(state, call):
                 return
             state.calls += 1
+            started = perf_counter()
             try:
                 value = state.function(call)
                 if state.info.phase is XposedPhase.REPLACE:
@@ -614,6 +664,7 @@ class NoverPlugin(HostBasePlugin):
                     param.setResult(value)
             except Exception as error:
                 self.tralaleloTralala(state, error, "Xposed")
+                self._finish_call(state, started)
                 return
             # три ошибки именно подряд
             # одна удача и счетчик снова ноль
@@ -621,6 +672,7 @@ class NoverPlugin(HostBasePlugin):
             # у нас не сикс севен суд
             state.errors = 0
             state.last_error = None
+            self._finish_call(state, started)
 
         return callback
 
@@ -628,13 +680,16 @@ class NoverPlugin(HostBasePlugin):
         if not self._state_ready(state, event):
             return None
         state.calls += 1
+        started = perf_counter()
         try:
             value = state.function(event)
         except Exception as error:
             self.tralaleloTralala(state, error, "integration")
+            self._finish_call(state, started)
             return None
         state.errors = 0
         state.last_error = None
+        self._finish_call(state, started)
         return value
 
     def _run_lifecycle(self, kind: HookKind, *, strict: bool) -> None:
@@ -676,6 +731,7 @@ class NoverPlugin(HostBasePlugin):
         if not self._state_ready(state, event):
             return keep()
         state.calls += 1
+        started = perf_counter()
         try:
             value = state.function(event)
             if value is not None and not isinstance(value, Decision):
@@ -684,11 +740,13 @@ class NoverPlugin(HostBasePlugin):
                 )
         except Exception as error:
             self.tralaleloTralala(state, error)
+            self._finish_call(state, started)
             if raise_errors:
                 raise
             return keep()
         state.errors = 0
         state.last_error = None
+        self._finish_call(state, started)
         return value or keep()
 
     def _all_states(self) -> tuple[RuntimeState, ...]:
@@ -711,6 +769,30 @@ class NoverPlugin(HostBasePlugin):
             self.tralaleloTralala(state, error, "condition")
             return False
         return True
+
+    def _finish_call(self, state: RuntimeState, started: float) -> None:
+        elapsed_ms = max(0.0, (perf_counter() - started) * 1000.0)
+        state.last_ms = elapsed_ms
+        state.max_ms = max(state.max_ms, elapsed_ms)
+        limit = state.control.time_limit_ms
+        if limit is None:
+            return
+        if elapsed_ms <= limit:
+            state.slow_streak = 0
+            return
+        state.slow_calls += 1
+        state.slow_streak += 1
+        if state.disabled or state.slow_streak < state.control.max_slow:
+            return
+        # первый тормоз еще можно назвать красивой сценой под дождем
+        # несколько подряд и это уже пять сантиметров в секунду буквально по profiler
+        state.last_error = f"SlowHandler: {elapsed_ms:.2f}ms > {limit:.2f}ms"
+        self.iduNahui(
+            state,
+            reason=(
+                f"after {state.slow_streak} consecutive slow calls: {state.last_error}"
+            ),
+        )
 
     def _states(self, kind: HookKind, name: str | None = None) -> Iterable[HandlerState]:
         for state in self._nover_handlers:
