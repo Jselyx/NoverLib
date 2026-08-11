@@ -265,10 +265,13 @@ class XposedInfo:
     priority: int = 0
     filters: tuple[Any, ...] = field(default_factory=tuple)
     max_errors: int = 3
+    optional: bool = False
 
     def __post_init__(self) -> None:
         if self.max_errors < 1:
             raise ValueError("max_errors must be at least 1")
+        if not isinstance(self.optional, bool):
+            raise TypeError("optional must be a bool")
         if self.phase is XposedPhase.REPLACE and isinstance(self.target, ConstructorRef):
             # replace конструктора не будет он еще не родился куда результат пихать
             raise ValueError("constructors cannot be replaced; use before or after")
@@ -333,8 +336,9 @@ class _Xposed:
         priority: int = 0,
         filters: tuple[Any, ...] = (),
         max_errors: int = 3,
+        optional: bool = False,
     ) -> Callable[[F], F]:
-        return self._decorate(target, XposedPhase.BEFORE, priority, filters, max_errors)
+        return self._decorate(target, XposedPhase.BEFORE, priority, filters, max_errors, optional)
 
     def after(
         self,
@@ -343,8 +347,9 @@ class _Xposed:
         priority: int = 0,
         filters: tuple[Any, ...] = (),
         max_errors: int = 3,
+        optional: bool = False,
     ) -> Callable[[F], F]:
-        return self._decorate(target, XposedPhase.AFTER, priority, filters, max_errors)
+        return self._decorate(target, XposedPhase.AFTER, priority, filters, max_errors, optional)
 
     def replace(
         self,
@@ -353,8 +358,9 @@ class _Xposed:
         priority: int = 0,
         filters: tuple[Any, ...] = (),
         max_errors: int = 3,
+        optional: bool = False,
     ) -> Callable[[F], F]:
-        return self._decorate(target, XposedPhase.REPLACE, priority, filters, max_errors)
+        return self._decorate(target, XposedPhase.REPLACE, priority, filters, max_errors, optional)
 
     @staticmethod
     def _decorate(
@@ -363,9 +369,10 @@ class _Xposed:
         priority: int,
         filters: tuple[Any, ...],
         max_errors: int,
+        optional: bool,
     ) -> Callable[[F], F]:
         # фильтры хост сам пусть жует мне еще свой mvel писать не хватало
-        info = XposedInfo(target, phase, priority, filters, max_errors)
+        info = XposedInfo(target, phase, priority, filters, max_errors, optional)
         return lambda function: _add_info(function, info)
 
 

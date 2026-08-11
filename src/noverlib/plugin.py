@@ -151,6 +151,7 @@ class XposedState:
     max_ms: float = 0.0
     slow_calls: int = 0
     slow_streak: int = 0
+    registration_failed: bool = False
 
 
 @dataclass(slots=True)
@@ -382,6 +383,8 @@ class NoverPlugin(HostBasePlugin):
         self._nover_disabled_groups.discard(group)
         if reset_handlers:
             for state in states:
+                if isinstance(state, XposedState) and state.registration_failed:
+                    continue
                 if state.disabled or state.errors or state.last_error is not None:
                     state.disabled = False
                     state.errors = 0
@@ -422,7 +425,7 @@ class NoverPlugin(HostBasePlugin):
                 state.last_error = None
                 changed = True
         for xstate in self._nover_xposed:
-            if xstate.name == name and xstate.disabled:
+            if xstate.name == name and xstate.disabled and not xstate.registration_failed:
                 xstate.disabled = False
                 xstate.errors = 0
                 xstate.last_error = None
@@ -625,29 +628,56 @@ class NoverPlugin(HostBasePlugin):
 
     def _register_xposed_hooks(self) -> None:
         for state in self._nover_xposed:
-            info = state.info
-            target = info.target
-            # replace цепляю через before да
-            # сначала мой код должен не сдохнуть
-            # ток потом setResult
-            # иначе оригинал уже убили а питон такой ой
-            # гениально было бы
-            before = self._xposed_callback(state) if info.phase is not XposedPhase.AFTER else None
-            after = self._xposed_callback(state) if info.phase is XposedPhase.AFTER else None
-            kwargs = {
-                "priority": info.priority,
-                "before": before,
-                "after": after,
-                "before_filters": list(info.filters) if before else None,
-                "after_filters": list(info.filters) if after else None,
-            }
-            if isinstance(target, MethodRef) and target.all_overloads:
-                # все overload это класс плюс имя а один это member канеш почему бы и нет
-                self.hook_all_methods(target.resolve(), target.name, **kwargs)
-            elif isinstance(target, ConstructorRef) and target.all_overloads:
-                self.hook_all_constructors(target.resolve(), **kwargs)
-            else:
-                self.hook_method(target.resolve(), **kwargs)
+            try:
+                self._register_xposed_hook(state)
+            except Exception as error:
+                if not state.info.optional:
+                    raise
+                self._disable_optional_xposed(state, error)
+
+    def _register_xposed_hook(self, state: XposedState) -> None:
+        info = state.info
+        target = info.target
+        # replace цепляю через before да
+        # сначала мой код должен не сдохнуть
+        # ток потом setResult
+        # иначе оригинал уже убили а питон такой ой
+        # гениально было бы
+        before = self._xposed_callback(state) if info.phase is not XposedPhase.AFTER else None
+        after = self._xposed_callback(state) if info.phase is XposedPhase.AFTER else None
+        kwargs = {
+            "priority": info.priority,
+            "before": before,
+            "after": after,
+            "before_filters": list(info.filters) if before else None,
+            "after_filters": list(info.filters) if after else None,
+        }
+        if isinstance(target, MethodRef) and target.all_overloads:
+            # все overload это класс плюс имя а один это member канеш почему бы и нет
+            registration = self.hook_all_methods(target.resolve(), target.name, **kwargs)
+        elif isinstance(target, ConstructorRef) and target.all_overloads:
+            registration = self.hook_all_constructors(target.resolve(), **kwargs)
+        else:
+            registration = self.hook_method(target.resolve(), **kwargs)
+        if registration is None or registration == []:
+            raise RegisterError(
+                f"host returned no registration for Xposed handler {state.name}",
+                details={
+                    "handler": state.name,
+                    "target": getattr(target, "name", type(target).__name__),
+                },
+            )
+        state.registration_failed = False
+
+    def _disable_optional_xposed(self, state: XposedState, error: Exception) -> None:
+        state.registration_failed = True
+        state.errors = 1
+        state.last_error = f"{type(error).__name__}: {error}"
+        # город в котором метода нет уже закончился
+        # три раза искать труп не буду
+        # optional один улетит во франкс остальные живут
+        state.disabled = True
+        self.log(f"NoverLib optional Xposed handler {state.name} unavailable: {state.last_error}")
 
     def _xposed_callback(self, state: XposedState) -> Callable[[Any], None]:
         def callback(param: Any) -> None:

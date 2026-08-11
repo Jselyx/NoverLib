@@ -1,5 +1,5 @@
 from importlib import import_module
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -182,3 +182,80 @@ def test_first_method_rejects_all_overloads_target() -> None:
 
     with pytest.raises(ValueError, match="exact methods"):
         java.first_method(owner.all_methods("work"))
+
+
+def test_xposed_target_is_critical_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: FakeClass())
+    target = java.class_("demo.Work").method("missing")
+
+    class Plugin(NoverPlugin):
+        @xposed.after(target)
+        def critical_probe(self, call: Any) -> None:
+            del call
+
+    plugin = Plugin()
+
+    with pytest.raises(FindError, match="missing"):
+        plugin.on_plugin_load()
+
+    assert plugin._nover_loaded is False
+
+
+def test_optional_xposed_target_isolated_without_hiding_other_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeClass()
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: fake)
+    owner = java.class_("demo.Work")
+
+    class Plugin(NoverPlugin):
+        @xposed.after(owner.method("missing"), optional=True)
+        def optional_probe(self, call: Any) -> None:
+            del call
+
+        @xposed.before(owner.method("work"))
+        def working_probe(self, call: Any) -> None:
+            del call
+
+    plugin = Plugin()
+    plugin.on_plugin_load()
+
+    statuses = {status.name: status for status in plugin.handler_status()}
+    missing = statuses["optional_probe"]
+    assert plugin._nover_loaded is True
+    assert missing.disabled is True
+    assert missing.errors == 1
+    assert missing.calls == 0
+    assert missing.last_error is not None
+    assert "FindError" in missing.last_error
+    assert plugin._desktop_xposed[0]["member"] is fake.method
+    assert any("optional_probe unavailable" in line for line in plugin._desktop_logs)
+    assert plugin.enable_handler("optional_probe") is False
+
+
+def test_optional_xposed_rejects_empty_host_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(xposed_module, "find_class", lambda name: FakeClass())
+    target = java.class_("demo.Work").all_methods("missing")
+
+    class Plugin(NoverPlugin):
+        @xposed.before(target, optional=True)
+        def optional_probe(self, call: Any) -> None:
+            del call
+
+    plugin = Plugin()
+    monkeypatch.setattr(plugin, "hook_all_methods", lambda *args, **kwargs: [])
+    plugin.on_plugin_load()
+
+    status = plugin.handler_status()[0]
+    assert status.disabled is True
+    assert status.last_error is not None
+    assert "RegisterError" in status.last_error
+
+
+def test_optional_flag_rejects_truthy_non_bool() -> None:
+    target = java.class_("demo.Work").method("work")
+
+    with pytest.raises(TypeError, match="bool"):
+        xposed.after(target, optional=cast(Any, "yes"))
