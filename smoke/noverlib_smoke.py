@@ -72,7 +72,7 @@ class NoverLibSmokePlugin(NoverPlugin):
         self.ui.success("NoverLib smoke is alive", fragment=event.get("fragment"))
         self.log("NOVER_SMOKE_MENU")
 
-    @xposed.after(is_main_app)
+    @xposed.after(is_main_app, optional=True)
     def xposed_probe(self, call: Call) -> None:
         if not self._xposed_seen:
             self._xposed_seen = True

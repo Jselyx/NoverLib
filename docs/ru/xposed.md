@@ -175,7 +175,43 @@ static_field.set(42)
 Для instance field объект обязателен. Ошибка поиска класса, метода, constructor или field
 оборачивается в `FindError` с именем target и сигнатурой.
 
-## Изоляция и диагностика
+## Критические и optional хуки
+
+По умолчанию Xposed target критический. Если класс, метод или регистрация недоступны, plugin load
+завершается исходным исключением:
+
+```python
+@xposed.after(Target.method("requiredValue"))
+def required_value(self, call: Call) -> None:
+    ...
+```
+
+Такой режим нужен, когда без хука плагин не выполняет свою основную функцию.
+
+Для дополнительной возможности или диагностического probe укажи `optional=True`:
+
+```python
+@xposed.after(Target.method("debugValue"), optional=True)
+def debug_value(self, call: Call) -> None:
+    ...
+```
+
+Если optional target не разрешился или host не вернул регистрацию, NoverLib:
+
+- отключает только этот handler;
+- записывает `FindError` или `RegisterError` в `HandlerStatus.last_error`;
+- пишет причину в plugin log;
+- продолжает plugin load и регистрацию остальных хуков.
+
+Отсутствующая Java-цель не ищется три раза подряд: повторение того же reflection запроса не меняет
+классы загруженного приложения. `enable_handler` и `enable_group(..., reset_handlers=True)` не
+рисуют ложное восстановление незарегистрированного optional хука. После исправления target или
+обновления приложения перезагрузи плагин.
+
+`optional=True` влияет только на регистрацию. Если target найден и callback начал работать, его
+runtime ошибки обрабатываются обычным `max_errors`.
+
+## Runtime изоляция и диагностика
 
 `@xposed.before`, `after` и `replace` принимают `max_errors`. Счётчик принадлежит конкретному
 decorated handler. После трёх последовательных ошибок handler отключается, остальные hooks
@@ -183,11 +219,11 @@ decorated handler. После трёх последовательных ошиб
 
 ```python
 @xposed.after(Target.method("value"), max_errors=5)
-def optional_probe(self, call: Call) -> None:
+def fragile_probe(self, call: Call) -> None:
     ...
 ```
 
-Повторное включение: `plugin.enable_handler("optional_probe")`.
+Повторное включение: `plugin.enable_handler("fragile_probe")`.
 
 ## Desktop test
 

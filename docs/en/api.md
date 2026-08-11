@@ -88,12 +88,18 @@ accepts exact `MethodRef` values only; all-overload references are rejected.
 
 Decorators:
 
-- `@xposed.before(target, priority=0, filters=(), max_errors=3)`
+- `@xposed.before(target, priority=0, filters=(), max_errors=3, optional=False)`
 - `@xposed.after(...)`
 - `@xposed.replace(...)`
 
 `Call` exposes `args`, `this`, `method`, `result`, `set_result(value)` and `skip(result=None)`.
 Constructor replacement is rejected. Replacement is fail-open when its Python handler raises.
+
+Xposed targets are critical by default: reflection or host registration errors reject plugin load.
+With `optional=True`, a registration error disables only that handler, stores the exception in
+`HandlerStatus.last_error`, logs it and lets plugin load continue. Runtime callback errors still use
+`max_errors`. An unavailable optional handler cannot be re-enabled without reloading after its
+target becomes available.
 
 ## Integrations
 

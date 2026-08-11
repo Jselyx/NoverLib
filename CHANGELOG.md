@@ -14,6 +14,8 @@ All notable changes will be documented here. The format follows Keep a Changelog
 - Per-handler performance budgets with consecutive slow-call isolation.
 - Lazy Java reflection references and safe Xposed before, after and replace decorators.
 - Ordered Java class and exact-method fallbacks for version compatibility.
+- Explicit optional Xposed targets with isolated registration failures and critical-by-default
+  behavior.
 - Account-bound client facade with SDK feature gates.
 - Typed settings descriptors and desktop setting rows.
 - Declarative menu, intent and file-open integrations.
