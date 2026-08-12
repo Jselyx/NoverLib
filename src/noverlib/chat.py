@@ -838,6 +838,9 @@ class ChatHandle:
     def clear_fakes(self) -> int:
         return self._runtime.clear_fakes(self.key)
 
+    def fakes(self) -> tuple[FakeEvent, ...]:
+        return self._runtime.fakes(self.key)
+
     def refresh(self) -> None:
         self._runtime.refresh(self.key)
 
@@ -907,6 +910,9 @@ class ProfileHandle:
     def refresh(self) -> None:
         self._runtime.refresh_profile(self.key)
 
+    def require(self) -> None:
+        self._runtime.require(ChatFeature.PROFILE)
+
 
 class ProfileRuntime:
     def __init__(self, runtime: ChatRuntime) -> None:
@@ -921,6 +927,9 @@ class ProfileRuntime:
             for item in self._runtime.capabilities()
             if item.feature is ChatFeature.PROFILE
         )
+
+    def require(self) -> None:
+        self._runtime.require(ChatFeature.PROFILE)
 
 
 class ChatRuntime:
@@ -1036,6 +1045,15 @@ class ChatRuntime:
         self.plugin.ui.run(lambda: self._rollback_fake(live))
         self._emit_fake(live.event, "removed")
         return True
+
+    def fakes(self, key: ChatKey | None = None) -> tuple[FakeEvent, ...]:
+        with self._lock:
+            values = tuple(
+                live.event
+                for live in self._fakes.values()
+                if key is None or live.event.key == key
+            )
+        return tuple(sorted(values, key=lambda event: event.created_at))
 
     def clear_fakes(self, key: ChatKey | None = None) -> int:
         with self._lock:

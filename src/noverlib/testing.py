@@ -96,6 +96,62 @@ class PluginHarness(Generic[P]):
             return
         raise StateError(f"menu item not found: item_id={item_id!r}, text={text!r}")
 
+    def chat(self, account: int, dialog_id: int) -> Any:
+        return self.plugin.chat.at(account, dialog_id)
+
+    def profile(self, account: int, user_id: int) -> Any:
+        return self.plugin.profile.at(account, user_id)
+
+    def click_chat_action(
+        self,
+        *,
+        account: int,
+        dialog_id: int,
+        item_id: str | None = None,
+        text: str | None = None,
+        user: Any = None,
+        group: Any = None,
+        fragment: Any = None,
+        message: Any = None,
+    ) -> None:
+        # хост обычно приносит этот пакет сам
+        # на пк телеги нет так что вот нормальная кнопка а не квест собери json с закрытыми глазами
+        self.click_menu(
+            item_id=item_id,
+            text=text,
+            context={
+                "account": account,
+                "dialog_id": dialog_id,
+                "user": user,
+                "chat": group,
+                "fragment": fragment,
+                "message": message,
+            },
+        )
+
+    def click_profile_action(
+        self,
+        *,
+        account: int,
+        user_id: int,
+        item_id: str | None = None,
+        text: str | None = None,
+        user: Any = None,
+        user_full: Any = None,
+        fragment: Any = None,
+    ) -> None:
+        self.click_menu(
+            item_id=item_id,
+            text=text,
+            context={
+                "account": account,
+                "userId": user_id,
+                "user": user,
+                "userFull": user_full,
+                "fragment": fragment,
+            },
+        )
+
     def open_intent(self, index: int = 0, **values: Any) -> bool:
         try:
             info, hook_type = self.plugin._desktop_intents[index]
