@@ -108,6 +108,22 @@ max_errors=3)` receives `MenuClick`.
 
 `MenuPlace`: `MESSAGE`, `DRAWER`, `MAIN`, `CHAT`, `PROFILE`.
 
+## Chat and profile tools
+
+`plugin.chat.at(account, dialog_id)` returns a `ChatHandle` with per-dialog wallpaper, badge,
+alias, own-name color, header and session-only fake-event methods. `@chat.action` and
+`@chat.message_action` receive a typed `ChatAction`; `@chat.on_open`, `@chat.on_close`,
+`@chat.on_cell` and `@chat.on_fake` expose lifecycle events.
+
+`plugin.profile.at(account, user_id)` returns a `ProfileHandle` with local badge, name color, note,
+status and header-color methods. Use `@profile.action`, `@profile.on_open` and
+`@profile.on_close` for profile integration.
+
+Fake messages, service events, calls, typing, presence and read state stay in the active UI. They
+never use Telegram send or storage services and are removed on TTL, chat close or plugin unload.
+Use `plugin.chat.capabilities()` for runtime availability and `handle.require(...)` only for a
+feature which is essential to the plugin.
+
 `@intent.before(**filters)` and `@intent.after(**filters)` receive `IntentEvent`. Filters are
 `scheme`, `host`, `path`, `required_query`, `priority`, `action`, `allow_flags`, `deny_flags`,
 `mime_type`, `categories`, `max_errors`. `IntentEvent.stop()` returns the exact `True` required to

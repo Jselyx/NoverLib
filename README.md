@@ -63,12 +63,14 @@ load, and the host removes Xposed registrations during unload.
 ```python
 from noverlib import (
     NoverPlugin,
+    chat,
     files,
     hook_group,
     intent,
     java,
     menu,
     on,
+    profile,
     run_if,
     time_limit,
     ui,
@@ -87,6 +89,9 @@ from noverlib import (
 - `TaskGroup`: named `start`, `after` and `every` tasks stopped during plugin unload.
 - `ui`: UI-thread, bulletin, clipboard and dialog helpers.
 - `PluginHarness`: desktop execution of high-level hooks, menus, intents, files and Xposed callbacks.
+- `chat`, `plugin.chat`: per-account chat wallpapers, badges, aliases, header overrides and local
+  fake events without direct `ChatActivity` reflection in plugin code.
+- `profile`, `plugin.profile`: typed profile actions and persistent local user decorations.
 
 Every runtime handler is isolated from unrelated handlers. It is disabled after three consecutive
 errors by default, and a successful call resets its counter. Broken `@on.load` handlers and missing
@@ -119,6 +124,7 @@ manual or custom multi-file deployment.
 - [Xposed и reflection](docs/ru/xposed.md)
 - [Меню, intents, файлы, настройки и UI](docs/ru/integrations.md)
 - [Состояние, задачи и тесты](docs/ru/state-tasks-testing.md)
+- [Чаты, профили и локальные события](docs/ru/chat-profile.md)
 - [CLI и телефон](docs/ru/cli-device.md)
 - [Compatibility](docs/compatibility.md)
 - [English API reference](docs/en/api.md)
