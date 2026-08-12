@@ -34,6 +34,7 @@ from noverlib.chat import (
     ChatRuntime,
     _ActivityState,
     _LiveFake,
+    _CellVisual,
     _ProfileViewState,
 )
 from noverlib.errors import RegisterError
@@ -393,3 +394,22 @@ def test_profile_partial_apply_restores_every_recorded_change(monkeypatch: Any) 
 
     assert restored == ["цвет", "имя"]
     assert state.restores == []
+
+
+def test_draw_name_layout_is_restored_before_badge_work(monkeypatch: Any) -> None:
+    plugin, _ = make_plugin()
+    runtime = plugin.chat
+    original = object()
+    current = object()
+    cell = object()
+    visual = _CellVisual(ChatKey(0, 1), 2, None, draw_original_layout=original)
+    values = {"nameLayout": current}
+
+    def write(_owner: Any, name: str, value: Any) -> None:
+        values[name] = value
+
+    monkeypatch.setattr(runtime, "_set_field", write)
+    runtime._restore_draw_name(cell, visual)
+
+    assert values["nameLayout"] is original
+    assert visual.draw_original_layout is None

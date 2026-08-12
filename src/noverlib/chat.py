@@ -468,8 +468,9 @@ class _CellVisual:
     display_badge: str | None = None
     badge_width: float = 0.0
     outgoing: bool = False
-    old_name_color: int | None = None
+    name_color: int | None = None
     name_status_width: float = 0.0
+    draw_original_layout: Any = None
 
 
 def _add_chat_info(function: F, info: ChatHandlerInfo) -> F:
@@ -1481,6 +1482,7 @@ class ChatRuntime:
                 cell_owner,
                 "drawNamesLayout",
                 priority=85,
+                before=self._before_names_drawn,
                 after=self._after_names_drawn,
             )
             if not bound or not drawn:
@@ -1622,7 +1624,13 @@ class ChatRuntime:
 
     def _after_cell_bound(self, param: Any) -> None:
         cell = param.thisObject
-        self._guard(ChatFeature.BADGES, lambda: self._bind_cell_visual(cell))
+        try:
+            self._bind_cell_visual(cell)
+        except Exception as error:
+            # сама ячейка не дала даже автора достать
+            # тут уже обе декорации без глаз поэтому ошибки получают обе а чат все равно живет
+            self._record_feature_error(ChatFeature.BADGES, error)
+            self._record_feature_error(ChatFeature.NAME_COLOR, error)
 
     def _bind_cell_visual(self, cell: Any) -> None:
         message = cell.getMessageObject()
@@ -1648,10 +1656,14 @@ class ChatRuntime:
             author_id,
             badge,
             outgoing=bool(message.isOutOwner()),
+            name_color=name_color,
         )
         self._cells[id(cell)] = visual
-        if badge is not None or alias is not None or name_color is not None:
-            self._rebuild_name_layout(cell, visual, alias, name_color)
+        if badge is not None or alias is not None:
+            self._guard(
+                ChatFeature.BADGES,
+                lambda: self._rebuild_name_layout(cell, visual, alias),
+            )
         active = next(
             (
                 state
@@ -1707,26 +1719,17 @@ class ChatRuntime:
         cell: Any,
         visual: _CellVisual,
         alias: str | None,
-        name_color: int | None,
     ) -> None:
         old_layout = self._field(cell, "nameLayout")
         if old_layout is None or int(old_layout.getLineCount()) == 0:
             return
         text_module = import_module("android.text")
-        style_module = import_module("android.text.style")
         theme = import_module("org.telegram.ui.ActionBar").Theme
         density = float(cell.getResources().getDisplayMetrics().density)
         paint = theme.chat_namePaint
         source = alias or str(self._field(cell, "currentNameString") or old_layout.getText())
         source = source.replace("\n", " ").replace("\u200f", " ")
         span = text_module.SpannableString(source)
-        if name_color is not None:
-            span.setSpan(
-                style_module.ForegroundColorSpan(_java_color(name_color)),
-                0,
-                len(source),
-                33,
-            )
         badge_width = 0.0
         display_badge = None
         if visual.badge is not None:
@@ -1760,13 +1763,22 @@ class ChatRuntime:
         old_line_width = int(self._field(cell, "nameLayoutWidth") or 0)
         old_name_width = int(self._field(cell, "nameWidth") or old_line_width)
         new_line_width = math.ceil(float(new_layout.getLineWidth(0)))
-        self._set_field(cell, "nameLayout", new_layout)
-        self._set_field(cell, "nameLayoutWidth", new_line_width)
-        self._set_field(
-            cell,
-            "nameWidth",
-            max(0, old_name_width - old_line_width + new_line_width + int(reserved)),
-        )
+        try:
+            self._set_field(cell, "nameLayout", new_layout)
+            self._set_field(cell, "nameLayoutWidth", new_line_width)
+            self._set_field(
+                cell,
+                "nameWidth",
+                max(0, old_name_width - old_line_width + new_line_width + int(reserved)),
+            )
+        except Exception:
+            # имя уже могло стать новым а ширина еще старой
+            # чист ты это увидел и потом bubble делает сальто бем бем бем
+            # нет спасибо город верни таймлайн как был
+            self._set_field(cell, "nameLayout", old_layout)
+            self._set_field(cell, "nameLayoutWidth", old_line_width)
+            self._set_field(cell, "nameWidth", old_name_width)
+            raise
         visual.display_badge = display_badge
         visual.badge_width = badge_width
         visual.name_status_width = (
@@ -1800,12 +1812,67 @@ class ChatRuntime:
             return 0.0, None
         return float(paint.measureText(shortened)) + horizontal * 2, shortened
 
+    def _before_names_drawn(self, param: Any) -> None:
+        cell = param.thisObject
+        visual = self._cells.get(id(cell))
+        if visual is None or visual.name_color is None:
+            return
+        self._guard(
+            ChatFeature.NAME_COLOR,
+            lambda: self._swap_colored_name_for_draw(cell, visual),
+        )
+
+    def _swap_colored_name_for_draw(self, cell: Any, visual: _CellVisual) -> None:
+        old_layout = self._field(cell, "nameLayout")
+        if old_layout is None or int(old_layout.getLineCount()) == 0:
+            return
+        text_module = import_module("android.text")
+        styles = import_module("android.text.style")
+        value = text_module.SpannableString(old_layout.getText())
+        value.setSpan(
+            styles.ForegroundColorSpan(_java_color(cast(int, visual.name_color))),
+            0,
+            int(value.length()),
+            int(text_module.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE),
+        )
+        replacement = text_module.StaticLayout(
+            value,
+            old_layout.getPaint(),
+            int(old_layout.getWidth()),
+            text_module.Layout.Alignment.ALIGN_NORMAL,
+            1.0,
+            0.0,
+            False,
+        )
+        visual.draw_original_layout = old_layout
+        try:
+            self._set_field(cell, "nameLayout", replacement)
+        except Exception:
+            visual.draw_original_layout = None
+            raise
+
     def _after_names_drawn(self, param: Any) -> None:
         cell = param.thisObject
         visual = self._cells.get(id(cell))
-        if visual is None or visual.badge is None or visual.display_badge is None:
+        if visual is None:
+            return
+        # above setResult не тащить блять
+        # after это единственное место где чужой layout точно пора вернуть домой
+        # сначала возврат потом хоть клеймо рисуй хоть весь токийский гуль вспоминай
+        self._restore_draw_name(cell, visual)
+        if visual.badge is None or visual.display_badge is None:
             return
         self._guard(ChatFeature.BADGES, lambda: self._draw_badge(cell, param.args[0], visual))
+
+    def _restore_draw_name(self, cell: Any, visual: _CellVisual) -> None:
+        original = visual.draw_original_layout
+        if original is None:
+            return
+        visual.draw_original_layout = None
+        try:
+            self._set_field(cell, "nameLayout", original)
+        except Exception as error:
+            self._record_feature_error(ChatFeature.NAME_COLOR, error)
 
     def _draw_badge(self, cell: Any, canvas: Any, visual: _CellVisual) -> None:
         badge = visual.badge
