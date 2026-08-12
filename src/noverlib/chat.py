@@ -406,12 +406,15 @@ class _LiveFake:
 class _ActivityState:
     activity: Any
     context: ChatContext
+    background_saved: bool = False
     original_background: Any = None
     original_image: Any = None
     original_scale: Any = None
     original_render_effect: Any = None
     original_foreground: Any = None
     wallpaper_applied: bool = False
+    header_saved: bool = False
+    header_applied: bool = False
     original_title: Any = None
     original_subtitle: Any = None
     original_title_color: Any = None
@@ -1683,7 +1686,13 @@ class ChatRuntime:
         return 0
 
     def _restore_activity(self, state: _ActivityState) -> None:
-        del state
+        # макия сто лет растила девочку чтоб потом все равно ее отпустить
+        # а мы тут view на один чат одолжили и некоторые уже решили что он наш навсегда
+        for restore in (self._restore_header, self._restore_wallpaper):
+            try:
+                restore(state)
+            except Exception as error:
+                self.plugin.log(f"NoverLib chat restore failed: {error}")
 
     def _restore_profile_view(self, state: _ProfileViewState) -> None:
         for restore in reversed(state.restores):
@@ -1718,16 +1727,240 @@ class ChatRuntime:
                 self._apply_profile_view(state)
 
     def _apply_wallpaper(self, state: _ActivityState) -> None:
-        del state
+        if state.wallpaper_applied:
+            self._restore_wallpaper(state)
+        wallpaper = self._get_chat_profile(state.context.key).wallpaper
+        if wallpaper is None:
+            return
+        if not os.path.isfile(wallpaper.path):
+            raise FileNotFoundError(f"chat wallpaper does not exist: {wallpaper.path}")
+        content = getattr(state.activity, "contentView", None)
+        if content is None:
+            content = self._maybe_field(state.activity, "contentView")
+        if content is None:
+            raise StateError("ChatActivity contentView is unavailable")
+        if not state.background_saved:
+            getter = getattr(content, "getBackgroundImage", None)
+            state.original_background = getter() if callable(getter) else None
+            background_view = self._maybe_field(content, "backgroundView")
+            effect_getter = getattr(background_view, "getRenderEffect", None)
+            if callable(effect_getter):
+                state.original_render_effect = effect_getter()
+            state.background_saved = True
+
+        state.wallpaper_applied = True
+        try:
+            # синкай опять затопил весь токио красивой водой
+            # я щас хотя бы картинку заранее ужму а не отдам декодеру весь телефон на жертву
+            bitmap = self._wallpaper_bitmap(content, wallpaper)
+            drawables = import_module("android.graphics.drawable")
+            image = drawables.BitmapDrawable(state.activity.getResources(), bitmap)
+            image.setFilterBitmap(True)
+            image.setGravity(import_module("android.view").Gravity.FILL)
+            layers: list[Any] = [image]
+            if wallpaper.overlay_color is not None:
+                layers.append(drawables.ColorDrawable(_java_color(wallpaper.overlay_color)))
+            if wallpaper.dim > 0:
+                layers.append(
+                    drawables.ColorDrawable(_java_color(round(wallpaper.dim * 255) << 24))
+                )
+            drawable = image if len(layers) == 1 else drawables.LayerDrawable(layers)
+            content.setBackgroundImage(drawable, False)
+            self._apply_wallpaper_blur(content, wallpaper.blur, state)
+            invalidator = getattr(content, "invalidate", None)
+            if callable(invalidator):
+                invalidator()
+        except Exception:
+            # ой ну похуй раз сюда дошли значит половину фона уже могли ебнуть
+            # возвращаем все сейчас иначе следующий чат будет жить в чужом дитя погоды
+            self._restore_wallpaper(state)
+            raise
 
     def _apply_header(self, state: _ActivityState) -> None:
-        del state
+        if state.header_applied:
+            self._restore_header(state)
+        header = self._get_chat_profile(state.context.key).header
+        if header is None:
+            return
+        container = getattr(state.activity, "avatarContainer", None)
+        if container is None:
+            container = self._maybe_field(state.activity, "avatarContainer")
+        if container is None:
+            raise StateError("ChatActivity avatarContainer is unavailable")
+        title = self._header_view(container, "getTitleTextView", "titleTextView")
+        subtitle = self._header_view(container, "getSubtitleTextView", "subtitleTextView")
+        if title is None or subtitle is None:
+            raise StateError("chat header text views are unavailable")
+        if not state.header_saved:
+            state.original_title = self._read_view_text(title)
+            state.original_subtitle = self._read_view_text(subtitle)
+            state.original_title_color = self._read_text_color(title)
+            state.original_subtitle_color = self._read_text_color(subtitle)
+            state.header_saved = True
+
+        state.header_applied = True
+        try:
+            if header.title is not None:
+                title.setText(header.title)
+            if header.subtitle is not None:
+                subtitle.setText(header.subtitle)
+            if header.title_color is not None:
+                title.setTextColor(_java_color(header.title_color))
+            if header.subtitle_color is not None:
+                subtitle.setTextColor(_java_color(header.subtitle_color))
+            container.invalidate()
+        except Exception:
+            # алья по русски спалилась и сразу откатилась назад
+            # тут так же только без трех томов недосказанности
+            self._restore_header(state)
+            raise
 
     def _apply_profile_view(self, state: _ProfileViewState) -> None:
         del state
 
     def _notify_adapter(self, activity: Any) -> None:
-        del activity
+        adapter = getattr(activity, "chatAdapter", None)
+        if adapter is None:
+            adapter = self._maybe_field(activity, "chatAdapter")
+        notifier = getattr(adapter, "notifyDataSetChanged", None)
+        if callable(notifier):
+            notifier()
+        content = getattr(activity, "contentView", None)
+        invalidator = getattr(content, "invalidate", None)
+        if callable(invalidator):
+            invalidator()
+
+    def _restore_wallpaper(self, state: _ActivityState) -> None:
+        if not state.wallpaper_applied:
+            return
+        content = getattr(state.activity, "contentView", None)
+        if content is None:
+            content = self._maybe_field(state.activity, "contentView")
+        if content is not None:
+            setter = getattr(content, "setBackgroundImage", None)
+            if callable(setter):
+                setter(state.original_background, False)
+            background_view = self._maybe_field(content, "backgroundView")
+            effect_setter = getattr(background_view, "setRenderEffect", None)
+            if callable(effect_setter):
+                effect_setter(state.original_render_effect)
+            invalidator = getattr(content, "invalidate", None)
+            if callable(invalidator):
+                invalidator()
+        state.wallpaper_applied = False
+
+    def _restore_header(self, state: _ActivityState) -> None:
+        if not state.header_applied:
+            return
+        container = getattr(state.activity, "avatarContainer", None)
+        if container is None:
+            container = self._maybe_field(state.activity, "avatarContainer")
+        if container is not None:
+            title = self._header_view(container, "getTitleTextView", "titleTextView")
+            subtitle = self._header_view(container, "getSubtitleTextView", "subtitleTextView")
+            if title is not None:
+                title.setText(state.original_title)
+                if state.original_title_color is not None:
+                    title.setTextColor(state.original_title_color)
+            if subtitle is not None:
+                subtitle.setText(state.original_subtitle)
+                if state.original_subtitle_color is not None:
+                    subtitle.setTextColor(state.original_subtitle_color)
+            invalidator = getattr(container, "invalidate", None)
+            if callable(invalidator):
+                invalidator()
+        state.header_applied = False
+
+    def _wallpaper_bitmap(self, content: Any, wallpaper: ChatWallpaper) -> Any:
+        graphics = import_module("android.graphics")
+        metrics = content.getResources().getDisplayMetrics()
+        width = int(content.getWidth()) or int(metrics.widthPixels)
+        height = int(content.getHeight()) or int(metrics.heightPixels)
+        width = max(1, width)
+        height = max(1, height)
+        bounds = graphics.BitmapFactory.Options()
+        bounds.inJustDecodeBounds = True
+        graphics.BitmapFactory.decodeFile(wallpaper.path, bounds)
+        if int(bounds.outWidth) <= 0 or int(bounds.outHeight) <= 0:
+            raise ValueError(f"could not decode chat wallpaper: {wallpaper.path}")
+        sample = 1
+        # в тоннеле лето стояло сколько хотело
+        # эта картинка так не будет потому что 12000 на 9000 это уже не романтика а oom
+        while int(bounds.outWidth) // (sample * 2) >= width and int(bounds.outHeight) // (
+            sample * 2
+        ) >= height:
+            sample *= 2
+        options = graphics.BitmapFactory.Options()
+        options.inSampleSize = sample
+        source = graphics.BitmapFactory.decodeFile(wallpaper.path, options)
+        if source is None:
+            raise ValueError(f"could not decode chat wallpaper: {wallpaper.path}")
+        source_width = int(source.getWidth())
+        source_height = int(source.getHeight())
+        if wallpaper.scale is WallpaperScale.STRETCH:
+            return graphics.Bitmap.createScaledBitmap(source, width, height, True)
+        ratio = min(width / source_width, height / source_height)
+        if wallpaper.scale is WallpaperScale.CROP:
+            ratio = max(width / source_width, height / source_height)
+        scaled_width = max(1, round(source_width * ratio))
+        scaled_height = max(1, round(source_height * ratio))
+        scaled = graphics.Bitmap.createScaledBitmap(source, scaled_width, scaled_height, True)
+        if wallpaper.scale is WallpaperScale.CROP:
+            left = max(0, (scaled_width - width) // 2)
+            top = max(0, (scaled_height - height) // 2)
+            return graphics.Bitmap.createBitmap(scaled, left, top, width, height)
+        result = graphics.Bitmap.createBitmap(
+            width,
+            height,
+            graphics.Bitmap.Config.ARGB_8888,
+        )
+        canvas = graphics.Canvas(result)
+        canvas.drawBitmap(scaled, (width - scaled_width) / 2, (height - scaled_height) / 2, None)
+        return result
+
+    def _apply_wallpaper_blur(
+        self,
+        content: Any,
+        radius: float,
+        state: _ActivityState,
+    ) -> None:
+        background_view = self._maybe_field(content, "backgroundView")
+        setter = getattr(background_view, "setRenderEffect", None)
+        if not callable(setter):
+            return
+        if radius <= 0:
+            setter(state.original_render_effect)
+            return
+        graphics = import_module("android.graphics")
+        tile = graphics.Shader.TileMode.CLAMP
+        setter(graphics.RenderEffect.createBlurEffect(radius, radius, tile))
+
+    def _header_view(self, owner: Any, getter_name: str, field_name: str) -> Any:
+        getter = getattr(owner, getter_name, None)
+        if callable(getter):
+            value = getter()
+            if value is not None:
+                return value
+        return self._maybe_field(owner, field_name)
+
+    @staticmethod
+    def _read_view_text(view: Any) -> Any:
+        getter = getattr(view, "getText", None)
+        return getter() if callable(getter) else None
+
+    @staticmethod
+    def _read_text_color(view: Any) -> Any:
+        getter = getattr(view, "getTextColor", None)
+        return getter() if callable(getter) else None
+
+    @staticmethod
+    def _maybe_field(instance: Any, name: str) -> Any:
+        if instance is None:
+            return None
+        try:
+            return import_module("hook_utils").get_private_field(instance, name)
+        except Exception:
+            return None
 
 
 def _chat_profile_to_json(value: ChatProfile) -> dict[str, JsonValue]:
