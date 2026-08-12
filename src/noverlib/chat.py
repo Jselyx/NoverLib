@@ -16,6 +16,7 @@ from noverlib.contracts import Event
 from noverlib.errors import RegisterError, StateError
 from noverlib.integrations import MenuInfo, MenuPlace, menu
 from noverlib.storage import JsonValue, StateStore
+from noverlib.xposed import find_class
 
 F = TypeVar("F", bound=Callable[..., Any])
 CHAT_ATTR = "__nover_chat_handlers__"
@@ -408,6 +409,7 @@ class _ActivityState:
     original_image: Any = None
     original_scale: Any = None
     original_render_effect: Any = None
+    original_foreground: Any = None
     wallpaper_applied: bool = False
     original_title: Any = None
     original_subtitle: Any = None
@@ -932,10 +934,10 @@ class ChatRuntime:
         # Фрирен сто лет может ждать второй сезон а Java view столько не проживет
         # сначала возвращаю чужой интерфейс потом уже красиво ухожу в титры
         self.clear_fakes()
-        for state in tuple(self._activities.values()):
-            self._restore_activity(state)
-        for state in tuple(self._profile_views.values()):
-            self._restore_profile_view(state)
+        for activity_state in tuple(self._activities.values()):
+            self._restore_activity(activity_state)
+        for profile_state in tuple(self._profile_views.values()):
+            self._restore_profile_view(profile_state)
         self._activities.clear()
         self._profile_views.clear()
         self._cells.clear()
@@ -943,21 +945,21 @@ class ChatRuntime:
 
     def make_action(self, name: str, values: Mapping[str, Any], *, profile: bool) -> Any:
         if profile:
-            context = self._profile_context(values)
+            profile_context = self._profile_context(values)
             return ProfileAction(
                 plugin=self.plugin,
                 name=name,
-                account=context.account,
-                context=context,
-                handle=self.profile.at(context.account, context.user_id),
+                account=profile_context.account,
+                context=profile_context,
+                handle=self.profile.at(profile_context.account, profile_context.user_id),
             )
-        context = self._chat_context(values)
+        chat_context = self._chat_context(values)
         return ChatAction(
             plugin=self.plugin,
             name=name,
-            account=context.account,
-            context=context,
-            handle=self.at(context.account, context.dialog_id),
+            account=chat_context.account,
+            context=chat_context,
+            handle=self.at(chat_context.account, chat_context.dialog_id),
         )
 
     def action_info(
@@ -1054,7 +1056,15 @@ class ChatRuntime:
         current = self._get_chat_profile(key)
         if getattr(current, name) is None:
             return False
-        self._save_chat_profile(key, replace(current, **{name: None}))
+        if name == "wallpaper":
+            value = replace(current, wallpaper=None)
+        elif name == "self_name_color":
+            value = replace(current, self_name_color=None)
+        elif name == "header":
+            value = replace(current, header=None)
+        else:
+            raise ValueError(f"unknown nullable chat profile field: {name}")
+        self._save_chat_profile(key, value)
         return True
 
     def _set_badge(self, key: ChatKey, user_id: int, value: ChatBadge) -> None:
@@ -1222,6 +1232,68 @@ class ChatRuntime:
             state.errors = 0
             state.last_error = None
 
+    def iduNahui(self, feature: ChatFeature, error: Exception) -> None:
+        state = self._features[feature]
+        state.enabled = False
+        state.last_error = f"{type(error).__name__}: {error}"
+        state.reason = f"disabled after {state.errors} consecutive errors"
+        # 86 могли бы еще пять серий тащить сломанный легион в строю
+        # я не майор и телефон не поле боя так что этот участок закончил сезон
+        self.plugin.log(
+            f"NoverLib disabled chat feature {feature.value} after "
+            f"{state.errors} consecutive errors: {state.last_error}"
+        )
+        if feature in {
+            ChatFeature.FAKE_MESSAGES,
+            ChatFeature.FAKE_CALLS,
+            ChatFeature.FAKE_TYPING,
+            ChatFeature.FAKE_PRESENCE,
+            ChatFeature.FAKE_READ_STATE,
+        }:
+            self.clear_fakes()
+
+    def _guard(self, feature: ChatFeature, function: Callable[[], Any]) -> Any:
+        state = self._features[feature]
+        if not state.available or not state.enabled:
+            return None
+        state.calls += 1
+        try:
+            value = function()
+        except Exception as error:
+            state.errors += 1
+            state.last_error = f"{type(error).__name__}: {error}"
+            if state.errors >= 3:
+                self.iduNahui(feature, error)
+            else:
+                self.plugin.log(
+                    f"NoverLib chat feature {feature.value} failed "
+                    f"({state.errors}/3): {state.last_error}"
+                )
+            return None
+        state.errors = 0
+        state.last_error = None
+        return value
+
+    def _mark_available(self, *features: ChatFeature) -> None:
+        for feature in features:
+            state = self._features[feature]
+            state.available = True
+            state.enabled = True
+            state.reason = None
+
+    def _mark_unavailable(self, features: tuple[ChatFeature, ...], error: Exception) -> None:
+        reason = f"{type(error).__name__}: {error}"
+        for feature in features:
+            state = self._features[feature]
+            state.available = False
+            state.enabled = False
+            state.reason = reason
+            state.last_error = reason
+        self.plugin.log(
+            "NoverLib chat capability unavailable "
+            f"({', '.join(feature.value for feature in features)}): {reason}"
+        )
+
     def _chat_context(self, values: Mapping[str, Any]) -> ChatContext:
         account = _as_int(values.get("account", 0), "account")
         user = values.get("user")
@@ -1264,7 +1336,108 @@ class ChatRuntime:
     # чист ты когда видиш эту длину у ся в команте потом делаешь сальто бем бем бем
     # но хотя бы искать весь пиздец надо в одном файле
     def _register_android_hooks(self) -> None:
-        raise NotImplementedError
+        lifecycle = (
+            ChatFeature.WALLPAPER,
+            ChatFeature.HEADER,
+            ChatFeature.FAKE_MESSAGES,
+            ChatFeature.FAKE_CALLS,
+            ChatFeature.FAKE_TYPING,
+            ChatFeature.FAKE_PRESENCE,
+        )
+        try:
+            owner = find_class("org.telegram.ui.ChatActivity")
+            created = self.plugin.hook_all_methods(
+                owner,
+                "createView",
+                priority=90,
+                after=self._after_chat_created,
+            )
+            destroyed = self.plugin.hook_all_methods(
+                owner,
+                "onFragmentDestroy",
+                priority=90,
+                before=self._before_chat_destroyed,
+            )
+            if not created or not destroyed:
+                raise RegisterError("ChatActivity lifecycle hooks returned no registrations")
+        except Exception as error:
+            self._mark_unavailable(lifecycle, error)
+        else:
+            self._mark_available(*lifecycle)
+
+    def _after_chat_created(self, param: Any) -> None:
+        # createView вернул view значит декорации уже можно трогать
+        # раньше полезеш и получиш дитя погоды без дождя чисто два часа титров
+        activity = param.thisObject
+        try:
+            context = self._context_from_chat_activity(activity)
+        except Exception as error:
+            for feature in (ChatFeature.WALLPAPER, ChatFeature.HEADER):
+                self._record_feature_error(feature, error)
+            return
+        old = self._activities.pop(id(activity), None)
+        if old is not None:
+            self._restore_activity(old)
+        state = _ActivityState(activity, context)
+        self._activities[id(activity)] = state
+        self._guard(ChatFeature.WALLPAPER, lambda: self._apply_wallpaper(state))
+        self._guard(ChatFeature.HEADER, lambda: self._apply_header(state))
+        self._emit(
+            ChatEventKind.OPEN,
+            ChatOpen(
+                self.plugin,
+                ChatEventKind.OPEN.value,
+                context.account,
+                context,
+                self.at(context.account, context.dialog_id),
+            ),
+        )
+        # фейк могли создать когда чат был закрыт
+        # ну крч раз дверь открылась заводим актеров которых оставили в коридоре
+        for live in tuple(self._fakes.values()):
+            if live.event.key == context.key and live.activity is None:
+                self._show_fake(live)
+
+    def _before_chat_destroyed(self, param: Any) -> None:
+        activity = param.thisObject
+        state = self._activities.pop(id(activity), None)
+        if state is None:
+            return
+        self.clear_fakes(state.context.key)
+        self._restore_activity(state)
+        self._emit(
+            ChatEventKind.CLOSE,
+            ChatOpen(
+                self.plugin,
+                ChatEventKind.CLOSE.value,
+                state.context.account,
+                state.context,
+                self.at(state.context.account, state.context.dialog_id),
+            ),
+        )
+
+    def _context_from_chat_activity(self, activity: Any) -> ChatContext:
+        account = self._account_of(activity)
+        dialog_id = _as_int(activity.getDialogId(), "dialog_id")
+        raw = {"account": account, "dialog_id": dialog_id, "fragment": activity}
+        return ChatContext(ChatKey(account, dialog_id), activity, raw=raw)
+
+    def _record_feature_error(self, feature: ChatFeature, error: Exception) -> None:
+        def fail() -> None:
+            raise error
+
+        self._guard(feature, fail)
+
+    @staticmethod
+    def _account_of(fragment: Any) -> int:
+        getter = getattr(fragment, "getCurrentAccount", None)
+        if callable(getter):
+            return _as_int(getter(), "account")
+        for name in ("currentAccount", "selectedAccount"):
+            value = getattr(fragment, name, None)
+            if value is not None:
+                return _as_int(value, "account")
+        return 0
 
     def _restore_activity(self, state: _ActivityState) -> None:
         del state
@@ -1345,8 +1518,8 @@ def _chat_profile_from_json(raw: Mapping[str, JsonValue]) -> ChatProfile:
     if isinstance(wallpaper_raw, dict):
         wallpaper = ChatWallpaper(
             _need_str(wallpaper_raw, "path"),
-            float(wallpaper_raw.get("dim", 0.0)),
-            float(wallpaper_raw.get("blur", 0.0)),
+            _need_float(wallpaper_raw.get("dim", 0.0), "dim"),
+            _need_float(wallpaper_raw.get("blur", 0.0), "blur"),
             _optional_color(wallpaper_raw.get("overlay_color")),
             WallpaperScale(str(wallpaper_raw.get("scale", WallpaperScale.CROP.value))),
         )
@@ -1501,3 +1674,9 @@ def _optional_str(value: JsonValue) -> str | None:
     if not isinstance(value, str):
         raise TypeError("value must be a string")
     return value
+
+
+def _need_float(value: JsonValue, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number")
+    return float(value)
