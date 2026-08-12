@@ -2215,12 +2215,16 @@ class ChatRuntime:
         owner.peer_id = self._dialog_peer(state)
         from_user_id = fake.payload.get("from_user_id")
         if from_user_id is None and owner.out:
+            # исходящее без автора это телега отправила сама себе видимо
+            # кирито бы назвался сам а не ждал пока система догадается
             from_user_id = self._self_user_id(fake.key.account)
         if from_user_id is not None:
             owner.from_id = self._user_peer(int(from_user_id))
             owner.flags = int(owner.flags) | 256
         reply_to = fake.payload.get("reply_to")
         if reply_to is not None:
+            # reply header отдельный TL зверь потому что просто id было слишком удобно
+            # евангелион тоже мог закончиться один раз но дедам понадобилось еще
             header = find_class("org.telegram.tgnet.TLRPC$TL_messageReplyHeader")()
             header.reply_to_msg_id = int(reply_to)
             owner.reply_to = header
@@ -2270,6 +2274,8 @@ class ChatRuntime:
         if current_chat is not None:
             class_name = str(current_chat.getClass().getSimpleName()).lower()
         if "channel" in class_name:
+            # группа и канал оба отрицательные вот такой ахуенный паспорт
+            # смотрим класс чата иначе сервисное сообщение уйдет жить к соседям
             peer = find_class("org.telegram.tgnet.TLRPC$TL_peerChannel")()
             peer.channel_id = chat_id
             return peer
