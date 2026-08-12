@@ -33,8 +33,8 @@ from noverlib.chat import (
     CHAT_STATE_VERSION,
     ChatRuntime,
     _ActivityState,
-    _LiveFake,
     _CellVisual,
+    _LiveFake,
     _ProfileViewState,
 )
 from noverlib.errors import RegisterError
