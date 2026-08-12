@@ -1604,6 +1604,8 @@ class ChatRuntime:
         state = self._activities.pop(id(activity), None)
         if state is None:
             return
+        # ну все серия кончилась массовку выгнать фон вернуть
+        # не надо делать как синкай и таскать дождь в следующий фильм нахуй
         self.clear_fakes(state.context.key)
         self._restore_activity(state)
         self._emit(
@@ -1624,6 +1626,8 @@ class ChatRuntime:
             dialog_id = int(activity.getDialogId())
             if dialog_id <= 0:
                 return
+            # отрицательный dialog тут группа а мы пришли к конкретному человеку
+            # ща еще канал накрасим и будем как синдзи который опять сел не в то
             account = self._account_of(activity)
             module = import_module("org.telegram.messenger")
             user = module.MessagesController.getInstance(account).getUser(dialog_id)
@@ -1657,6 +1661,8 @@ class ChatRuntime:
         state = self._profile_views.pop(id(param.thisObject), None)
         if state is None:
             return
+        # кнопка назад не означает что имя теперь наше навсегда алло
+        # макия отпустила и мы отпустим тут выбора нет
         self._restore_profile_view(state)
         self._emit(
             ChatEventKind.PROFILE_CLOSE,
