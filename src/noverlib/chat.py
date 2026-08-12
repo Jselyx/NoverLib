@@ -1919,10 +1919,10 @@ class ChatRuntime:
             return
         graphics = import_module("android.graphics")
         density = float(cell.getResources().getDisplayMetrics().density)
-        name_x = float(self._field(cell, "nameX") or 0.0)
-        name_y = float(self._field(cell, "nameY") or 0.0)
+        name_x, name_y = self._drawn_name_point(cell, density)
+        name_offset = float(self._field(cell, "nameOffsetX") or 0.0)
         name_width = float(self._field(cell, "nameLayoutWidth") or 0.0)
-        left = name_x + name_width + visual.name_status_width + _px(4, density)
+        left = name_x + name_offset + name_width + visual.name_status_width + _px(4, density)
         top = name_y - _px(1, density)
         bottom = top + _px(17, density)
         right = left + visual.badge_width
@@ -1948,6 +1948,31 @@ class ChatRuntime:
         text_width = float(paint.measureText(text))
         baseline = top + (bottom - top - (paint.descent() + paint.ascent())) / 2
         canvas.drawText(text, left + (visual.badge_width - text_width) / 2, baseline, paint)
+
+    def _drawn_name_point(self, cell: Any, density: float) -> tuple[float, float]:
+        name_x = float(self._field(cell, "nameX") or 0.0)
+        name_y = float(self._field(cell, "nameY") or 0.0)
+        transition = self._maybe_field(cell, "transitionParams")
+        progress = float(self._maybe_field(transition, "animateChangeProgress") or 0.0)
+        if bool(self._maybe_field(transition, "animateSign")):
+            old_x = float(self._maybe_field(transition, "animateNameX") or 0.0)
+            name_x = old_x + (name_x - old_x) * progress
+
+        draw_avatar = bool(self._maybe_field(cell, "drawNameAvatar"))
+        avatar_alpha = 1.0 if draw_avatar else 0.0
+        if bool(self._maybe_field(transition, "animateDrawAvatar")):
+            start = 0.0 if draw_avatar else 1.0
+            avatar_alpha = start + (avatar_alpha - start) * progress
+
+        # телега в анимации рисует имя вообще не там где оставила nameX
+        # ахуеть мы уже в ранобэ 16.5 только вместо кирито тут два float ебутся
+        # посчитаем тот же nx а то клеймо уедет в другой таймлайн
+        name_x += _px(32.33, density) * avatar_alpha
+        if self._maybe_field(cell, "adminLayout") is None:
+            name_y += _px(5, density) * avatar_alpha
+        else:
+            name_y -= _px(2.33, density) * avatar_alpha
+        return name_x, name_y
 
     def _badge_right_limit(self, cell: Any, density: float) -> float:
         left = float(self._field(cell, "backgroundDrawableLeft") or 0.0)
