@@ -1256,7 +1256,7 @@ class ChatRuntime:
             live = _LiveFake(event)
             self._fakes[fake_id] = live
         try:
-            self.plugin.ui.run(lambda: self._show_fake(live))
+            self.plugin.ui.run(lambda: self._show_fake(live, strict=True))
         except Exception:
             # фарфоровая кукла костюм не дошила и не вышла в нем на сцену
             # вот и этот огрызок в словаре лежать не будет
@@ -1343,9 +1343,20 @@ class ChatRuntime:
         }:
             self.clear_fakes()
 
-    def _guard(self, feature: ChatFeature, function: Callable[[], Any]) -> Any:
+    def _guard(
+        self,
+        feature: ChatFeature,
+        function: Callable[[], Any],
+        *,
+        reraise: bool = False,
+    ) -> Any:
         state = self._features[feature]
         if not state.available or not state.enabled:
+            if reraise:
+                raise RegisterError(
+                    f"chat feature {feature.value} is unavailable",
+                    details={"feature": feature.value, "reason": state.reason},
+                )
             return None
         state.calls += 1
         try:
@@ -1360,6 +1371,8 @@ class ChatRuntime:
                     f"NoverLib chat feature {feature.value} failed "
                     f"({state.errors}/3): {state.last_error}"
                 )
+            if reraise:
+                raise
             return None
         state.errors = 0
         state.last_error = None
@@ -1528,7 +1541,14 @@ class ChatRuntime:
         # ну крч раз дверь открылась заводим актеров которых оставили в коридоре
         for live in tuple(self._fakes.values()):
             if live.event.key == context.key and live.activity is None:
-                self._show_fake(live)
+                try:
+                    self._show_fake(live, strict=True)
+                except Exception as error:
+                    # актер до сцены не дошел значит в следующей серии его внезапно тоже нет
+                    # звездное дитя уже показывало как забытая цель выглядит мне хватило
+                    self._fakes.pop(live.event.id, None)
+                    self._rollback_fake(live)
+                    self.plugin.log(f"NoverLib dropped queued fake {live.event.id}: {error}")
 
     def _before_chat_destroyed(self, param: Any) -> None:
         activity = param.thisObject
@@ -1570,7 +1590,7 @@ class ChatRuntime:
                 self._restore_profile_view(old)
             state = _ProfileViewState(activity, context)
             self._profile_views[id(activity)] = state
-            self._apply_profile_view(state)
+            self._apply_profile_safely(state)
             self._emit(
                 ChatEventKind.PROFILE_OPEN,
                 ProfileAction(
@@ -1931,7 +1951,7 @@ class ChatRuntime:
         if live.activity is not None:
             self._notify_adapter(live.activity)
 
-    def _show_fake(self, live: _LiveFake) -> None:
+    def _show_fake(self, live: _LiveFake, *, strict: bool = False) -> None:
         if live.activity is not None:
             return
         state = next(
@@ -1948,14 +1968,22 @@ class ChatRuntime:
             feature = ChatFeature(str(live.event.payload["feature"]))
             live.activity = state.activity
             live.rollback.append(lambda: self._refresh_fake_notices(state))
-            self._guard(feature, lambda: self._refresh_fake_notices(state))
+            self._guard(
+                feature,
+                lambda: self._refresh_fake_notices(state),
+                reraise=strict,
+            )
             return
         feature = (
             ChatFeature.FAKE_CALLS
             if live.event.kind is FakeMessageKind.CALL
             else ChatFeature.FAKE_MESSAGES
         )
-        self._guard(feature, lambda: self._insert_fake_message(state, live))
+        self._guard(
+            feature,
+            lambda: self._insert_fake_message(state, live),
+            reraise=strict,
+        )
 
     def _insert_fake_message(self, state: _ActivityState, live: _LiveFake) -> None:
         activity = state.activity
@@ -2129,7 +2157,7 @@ class ChatRuntime:
     def _refresh_profile_now(self, key: ProfileKey) -> None:
         for state in self._profile_views.values():
             if state.context.key == key:
-                self._guard(ChatFeature.PROFILE, partial(self._apply_profile_view, state))
+                self._guard(ChatFeature.PROFILE, partial(self._apply_profile_safely, state))
 
     def _apply_wallpaper(self, state: _ActivityState) -> None:
         if state.wallpaper_applied:
@@ -2281,6 +2309,15 @@ class ChatRuntime:
         invalidator = getattr(fragment, "invalidate", None)
         if callable(invalidator):
             invalidator()
+
+    def _apply_profile_safely(self, state: _ProfileViewState) -> None:
+        try:
+            self._apply_profile_view(state)
+        except Exception:
+            # одна копия имени могла уже стать цветной а вторая щас обосралась
+            # ну и че оставлять полпрофиля как полконцовки франкса конечно нет
+            self._restore_profile_view(state)
+            raise
 
     @staticmethod
     def _restore_profile_text(view: Any, text: Any, color: Any) -> None:

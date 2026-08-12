@@ -21,6 +21,7 @@ from noverlib import (
     NoverPlugin,
     PluginHarness,
     ProfileAction,
+    ProfileContext,
     ProfileKey,
     StateStore,
     WallpaperScale,
@@ -33,6 +34,7 @@ from noverlib.chat import (
     ChatRuntime,
     _ActivityState,
     _LiveFake,
+    _ProfileViewState,
 )
 from noverlib.errors import RegisterError
 
@@ -354,3 +356,40 @@ def test_fake_android_path_contains_no_send_or_storage_calls() -> None:
     assert "SendMessagesHelper" not in source
     assert "MessagesStorage" not in source
     assert "ConnectionsManager" not in source
+
+
+def test_strict_fake_show_does_not_return_invisible_success(monkeypatch: Any) -> None:
+    plugin, _ = make_plugin()
+    runtime = plugin.chat
+    key = ChatKey(0, 9)
+    activity = object()
+    runtime._activities[id(activity)] = _ActivityState(activity, ChatContext(key))
+    runtime._mark_available(ChatFeature.FAKE_MESSAGES)
+    monkeypatch.setattr(runtime, "_insert_fake_message", lambda _state, _live: boom())
+
+    with pytest.raises(RuntimeError, match="декорация"):
+        plugin.chat.at(0, 9).fake_message("сцена", from_user_id=2)
+    assert runtime.fakes(key) == ()
+
+
+def boom() -> None:
+    raise RuntimeError("декорация упала")
+
+
+def test_profile_partial_apply_restores_every_recorded_change(monkeypatch: Any) -> None:
+    plugin, _ = make_plugin()
+    runtime = plugin.chat
+    restored: list[str] = []
+    state = _ProfileViewState(object(), ProfileContext(ProfileKey(0, 1)))
+
+    def half_apply(current: _ProfileViewState) -> None:
+        current.restores.append(lambda: restored.append("имя"))
+        current.restores.append(lambda: restored.append("цвет"))
+        raise RuntimeError("вторая копия умерла")
+
+    monkeypatch.setattr(runtime, "_apply_profile_view", half_apply)
+    with pytest.raises(RuntimeError, match="вторая копия"):
+        runtime._apply_profile_safely(state)
+
+    assert restored == ["цвет", "имя"]
+    assert state.restores == []
