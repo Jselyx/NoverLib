@@ -2079,6 +2079,8 @@ class ChatRuntime:
                 self.plugin.log(f"NoverLib chat restore failed: {error}")
 
     def _restore_profile_view(self, state: _ProfileViewState) -> None:
+        # откаты лежат в порядке как я успел натворить хуйню
+        # назад идем наоборот иначе сначала вернем имя а потом воскресим его цветной труп
         for restore in reversed(state.restores):
             try:
                 restore()
@@ -2087,6 +2089,8 @@ class ChatRuntime:
         state.restores.clear()
 
     def _rollback_fake(self, live: _LiveFake) -> None:
+        # тралалеро архиверо щас по одной полке вынесет весь фейк обратно
+        # если одна полка пукает остальные все равно чистим тут не совет SEELE
         for rollback in reversed(live.rollback):
             try:
                 rollback()
@@ -2099,6 +2103,8 @@ class ChatRuntime:
     def _show_fake(self, live: _LiveFake, *, strict: bool = False) -> None:
         if live.activity is not None:
             return
+        # закрытый чат не обязан материализовать сообщение силой мысли
+        # оно посидит в коридоре как хина с туннелем и дождется своего времени
         state = next(
             (
                 item
