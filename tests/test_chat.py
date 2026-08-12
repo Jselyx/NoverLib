@@ -432,3 +432,89 @@ def test_draw_name_layout_is_restored_before_badge_work(monkeypatch: Any) -> Non
 
     assert values["nameLayout"] is original
     assert visual.draw_original_layout is None
+
+
+def test_chat_restore_returns_wallpaper_header_and_colors(monkeypatch: Any) -> None:
+    class TextView:
+        def __init__(self, text: str, color: int) -> None:
+            self.text = text
+            self.color = color
+
+        def setText(self, value: Any) -> None:
+            self.text = str(value)
+
+        def setTextColor(self, value: int) -> None:
+            self.color = value
+
+    class Header:
+        def __init__(self) -> None:
+            self.title = TextView("чужое имя", 30)
+            self.subtitle = TextView("чужой статус", 40)
+            self.invalidated = False
+
+        def getTitleTextView(self) -> TextView:
+            return self.title
+
+        def getSubtitleTextView(self) -> TextView:
+            return self.subtitle
+
+        def invalidate(self) -> None:
+            self.invalidated = True
+
+    class Background:
+        def __init__(self) -> None:
+            self.effect: Any = "blurred"
+
+        def setRenderEffect(self, value: Any) -> None:
+            self.effect = value
+
+    class Content:
+        def __init__(self) -> None:
+            self.image: Any = "custom"
+            self.invalidated = False
+
+        def setBackgroundImage(self, value: Any, motion: bool) -> None:
+            assert motion is False
+            self.image = value
+
+        def invalidate(self) -> None:
+            self.invalidated = True
+
+    plugin, _ = make_plugin()
+    runtime = plugin.chat
+    content = Content()
+    header = Header()
+    background = Background()
+    activity = SimpleNamespace(contentView=content, avatarContainer=header)
+    state = _ActivityState(
+        activity,
+        ChatContext(ChatKey(0, 1)),
+        background_saved=True,
+        original_background="telegram-wallpaper",
+        original_render_effect="telegram-blur",
+        wallpaper_applied=True,
+        header_saved=True,
+        header_applied=True,
+        original_title="telegram-name",
+        original_subtitle="telegram-status",
+        original_title_color=10,
+        original_subtitle_color=20,
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_maybe_field",
+        lambda owner, name: background if owner is content and name == "backgroundView" else None,
+    )
+
+    runtime._restore_activity(state)
+
+    assert content.image == "telegram-wallpaper"
+    assert content.invalidated is True
+    assert background.effect == "telegram-blur"
+    assert header.title.text == "telegram-name"
+    assert header.subtitle.text == "telegram-status"
+    assert header.title.color == 10
+    assert header.subtitle.color == 20
+    assert header.invalidated is True
+    assert state.wallpaper_applied is False
+    assert state.header_applied is False
