@@ -1145,53 +1145,64 @@ class ChatRuntime:
     def _save_chat_profile(self, key: ChatKey, value: ChatProfile) -> None:
         raw = _chat_profile_to_json(value)
         self._write_section("chats", key.state_key, raw if _profile_has_values(value) else None)
-        self.refresh(key)
 
     def _change_chat(self, key: ChatKey, **changes: Any) -> None:
-        self._save_chat_profile(key, replace(self._get_chat_profile(key), **changes))
+        with self._lock:
+            self._save_chat_profile(key, replace(self._get_chat_profile(key), **changes))
+        self.refresh(key)
 
     def _clear_chat_value(self, key: ChatKey, name: str) -> bool:
-        current = self._get_chat_profile(key)
-        if getattr(current, name) is None:
-            return False
-        if name == "wallpaper":
-            value = replace(current, wallpaper=None)
-        elif name == "self_name_color":
-            value = replace(current, self_name_color=None)
-        elif name == "header":
-            value = replace(current, header=None)
-        else:
-            raise ValueError(f"unknown nullable chat profile field: {name}")
-        self._save_chat_profile(key, value)
+        with self._lock:
+            current = self._get_chat_profile(key)
+            if getattr(current, name) is None:
+                return False
+            if name == "wallpaper":
+                value = replace(current, wallpaper=None)
+            elif name == "self_name_color":
+                value = replace(current, self_name_color=None)
+            elif name == "header":
+                value = replace(current, header=None)
+            else:
+                raise ValueError(f"unknown nullable chat profile field: {name}")
+            self._save_chat_profile(key, value)
+        self.refresh(key)
         return True
 
     def _set_badge(self, key: ChatKey, user_id: int, value: ChatBadge) -> None:
         user_id = _user_id(user_id)
-        current = self._get_chat_profile(key)
-        badges = dict(current.badges)
-        badges[user_id] = value
-        self._save_chat_profile(key, replace(current, badges=badges))
+        with self._lock:
+            current = self._get_chat_profile(key)
+            badges = dict(current.badges)
+            badges[user_id] = value
+            self._save_chat_profile(key, replace(current, badges=badges))
+        self.refresh(key)
 
     def _remove_badge(self, key: ChatKey, user_id: int) -> bool:
-        current = self._get_chat_profile(key)
-        badges = dict(current.badges)
-        if badges.pop(_user_id(user_id), None) is None:
-            return False
-        self._save_chat_profile(key, replace(current, badges=badges))
+        with self._lock:
+            current = self._get_chat_profile(key)
+            badges = dict(current.badges)
+            if badges.pop(_user_id(user_id), None) is None:
+                return False
+            self._save_chat_profile(key, replace(current, badges=badges))
+        self.refresh(key)
         return True
 
     def _set_alias(self, key: ChatKey, user_id: int, value: str) -> None:
-        current = self._get_chat_profile(key)
-        aliases = dict(current.aliases)
-        aliases[_user_id(user_id)] = value
-        self._save_chat_profile(key, replace(current, aliases=aliases))
+        with self._lock:
+            current = self._get_chat_profile(key)
+            aliases = dict(current.aliases)
+            aliases[_user_id(user_id)] = value
+            self._save_chat_profile(key, replace(current, aliases=aliases))
+        self.refresh(key)
 
     def _remove_alias(self, key: ChatKey, user_id: int) -> bool:
-        current = self._get_chat_profile(key)
-        aliases = dict(current.aliases)
-        if aliases.pop(_user_id(user_id), None) is None:
-            return False
-        self._save_chat_profile(key, replace(current, aliases=aliases))
+        with self._lock:
+            current = self._get_chat_profile(key)
+            aliases = dict(current.aliases)
+            if aliases.pop(_user_id(user_id), None) is None:
+                return False
+            self._save_chat_profile(key, replace(current, aliases=aliases))
+        self.refresh(key)
         return True
 
     def _get_person_profile(self, key: ProfileKey) -> PersonProfile:
@@ -1205,16 +1216,25 @@ class ChatRuntime:
             return PersonProfile()
 
     def _change_person(self, key: ProfileKey, **changes: Any) -> None:
-        value = replace(self._get_person_profile(key), **changes)
-        raw = _person_profile_to_json(value)
-        self._write_section("people", key.state_key, raw if _person_has_values(value) else None)
+        with self._lock:
+            value = replace(self._get_person_profile(key), **changes)
+            raw = _person_profile_to_json(value)
+            self._write_section("people", key.state_key, raw if _person_has_values(value) else None)
         self.refresh_profile(key)
 
     def _clear_person_value(self, key: ProfileKey, name: str) -> bool:
-        current = self._get_person_profile(key)
-        if getattr(current, name) is None:
-            return False
-        self._change_person(key, **{name: None})
+        with self._lock:
+            current = self._get_person_profile(key)
+            if getattr(current, name) is None:
+                return False
+            value = replace(current, **{name: None})
+            raw = _person_profile_to_json(value)
+            self._write_section(
+                "people",
+                key.state_key,
+                raw if _person_has_values(value) else None,
+            )
+        self.refresh_profile(key)
         return True
 
     def _make_notice(
@@ -1527,7 +1547,17 @@ class ChatRuntime:
         try:
             context = self._context_from_chat_activity(activity)
         except Exception as error:
-            for feature in (ChatFeature.WALLPAPER, ChatFeature.HEADER):
+            # dialog id не достали значит тут не только обои ослепли
+            # весь чатовый состав без ключа ходит как 86 без карты сектора
+            for feature in (
+                ChatFeature.WALLPAPER,
+                ChatFeature.HEADER,
+                ChatFeature.FAKE_MESSAGES,
+                ChatFeature.FAKE_CALLS,
+                ChatFeature.FAKE_TYPING,
+                ChatFeature.FAKE_PRESENCE,
+                ChatFeature.FAKE_READ_STATE,
+            ):
                 self._record_feature_error(feature, error)
             return
         old = self._activities.pop(id(activity), None)
@@ -2232,10 +2262,16 @@ class ChatRuntime:
     def _refresh_chat_now(self, key: ChatKey) -> None:
         for state in self._activities.values():
             if state.context.key == key:
-                self._apply_wallpaper(state)
-                self._apply_header(state)
-                self._apply_read_notices(state)
-                self._notify_adapter(state.activity)
+                self._guard(ChatFeature.WALLPAPER, partial(self._apply_wallpaper, state))
+                self._guard(ChatFeature.HEADER, partial(self._apply_header, state))
+                self._guard(
+                    ChatFeature.FAKE_READ_STATE,
+                    partial(self._apply_read_notices, state),
+                )
+                try:
+                    self._notify_adapter(state.activity)
+                except Exception as error:
+                    self.plugin.log(f"NoverLib chat refresh failed: {error}")
 
     def _refresh_profile_now(self, key: ProfileKey) -> None:
         for state in self._profile_views.values():

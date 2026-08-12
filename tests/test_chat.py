@@ -4,6 +4,7 @@ import inspect
 import json
 import time
 from pathlib import Path
+from threading import Barrier, Thread
 from types import SimpleNamespace
 from typing import Any
 
@@ -101,6 +102,26 @@ def test_profiles_round_trip_without_mixing_accounts_or_chats(tmp_path: Path) ->
     assert restored.wallpaper.scale is WallpaperScale.FIT
     assert clone.chat.at(1, 100).get_profile().badges[7].text == "другой аккаунт"
     assert clone.chat.at(0, -100).get_profile().aliases[7] == "другая группа"
+
+
+def test_parallel_profile_changes_do_not_overwrite_each_other() -> None:
+    plugin, _ = make_plugin()
+    handle = plugin.chat.at(0, 500)
+    workers = 12
+    barrier = Barrier(workers)
+
+    def write_badge(user_id: int) -> None:
+        barrier.wait()
+        handle.set_badge(user_id, f"роль {user_id}")
+
+    threads = [Thread(target=write_badge, args=(user_id,)) for user_id in range(1, workers + 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(2)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert set(handle.get_profile().badges) == set(range(1, workers + 1))
 
 
 def test_profile_tools_round_trip_and_clear_independently() -> None:
