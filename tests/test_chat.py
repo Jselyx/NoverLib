@@ -334,6 +334,30 @@ def test_role_limit_always_reserves_real_admin_label() -> None:
     assert role - admin == pytest.approx(12)
 
 
+def test_badge_follows_the_name_while_avatar_appears(monkeypatch: Any) -> None:
+    plugin, _ = make_plugin()
+    transition = SimpleNamespace(
+        animateSign=True,
+        animateNameX=2.0,
+        animateChangeProgress=0.5,
+        animateDrawAvatar=True,
+    )
+    cell = SimpleNamespace(
+        nameX=10.0,
+        nameY=20.0,
+        drawNameAvatar=True,
+        adminLayout=None,
+        transitionParams=transition,
+    )
+    monkeypatch.setattr(plugin.chat, "_field", lambda owner, name: getattr(owner, name))
+    monkeypatch.setattr(plugin.chat, "_maybe_field", lambda owner, name: getattr(owner, name, None))
+
+    x, y = plugin.chat._drawn_name_point(cell, density=2.0)
+
+    assert x == pytest.approx(38.33)
+    assert y == pytest.approx(25.0)
+
+
 def test_partial_fake_insertion_rolls_every_container_back(monkeypatch: Any) -> None:
     class Bag(list[Any]):
         def add(self, *args: Any) -> None:
