@@ -2640,6 +2640,8 @@ class ChatRuntime:
             message_id = int(event.payload["message_id"])
             current = notices.get(message_id)
             if current is None or current.created_at <= event.created_at:
+                # два фейка спорят прочитано сообщение или нет
+                # побеждает последний а не самый громкий как на разборе концовки франкса
                 notices[message_id] = event
         if not notices:
             return
@@ -2655,6 +2657,8 @@ class ChatRuntime:
             if notice_event is None:
                 continue
             owner = message.messageOwner
+            # прежде чем соврать сохраняю все три флага
+            # один забудеш и галочка останется после титров как убийца в оши но ко
             state.read_bases[message_id] = (
                 owner,
                 bool(owner.unread),
@@ -2670,6 +2674,8 @@ class ChatRuntime:
         if values is None:
             return
         try:
+            # иногда chaquopy делает java list нормальным iterable
+            # иногда вспоминает что он особенный и просит size get ну канеш
             yield from values
             return
         except TypeError:
