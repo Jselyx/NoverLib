@@ -1477,6 +1477,9 @@ class ChatRuntime:
             ChatFeature.FAKE_PRESENCE,
             ChatFeature.FAKE_READ_STATE,
         )
+        # чат сначала строит view потом когда ему наскучило зовет destroy
+        # ну крч между этими двумя сериями мы и живем
+        # пропустиш вторую и обои прошлого чата останутся как травма хироши
         try:
             owner = find_class("org.telegram.ui.ChatActivity")
             created = self.plugin.hook_all_methods(
@@ -1497,6 +1500,10 @@ class ChatRuntime:
             self._mark_unavailable(lifecycle, error)
         else:
             self._mark_available(*lifecycle)
+
+        # одна cell ездит по списку и каждый раз притворяется другим сообщением
+        # прям ай в оши но ко только эта хотя бы честно зовет setMessageObject
+        # тут хватаем автора а на drawNamesLayout уже лезем с краской
         try:
             cell_owner = find_class("org.telegram.ui.Cells.ChatMessageCell")
             bound = self.plugin.hook_all_methods(
@@ -1518,6 +1525,9 @@ class ChatRuntime:
             self._mark_unavailable((ChatFeature.BADGES, ChatFeature.NAME_COLOR), error)
         else:
             self._mark_available(ChatFeature.BADGES, ChatFeature.NAME_COLOR)
+
+        # профиль живет отдельно потому что телега решила два экрана это две религии
+        # марин один костюм быстрее собирала чем я тут две версии одного имени
         try:
             profile_owner = find_class("org.telegram.ui.ProfileActivity")
             profile_created = self.plugin.hook_all_methods(
