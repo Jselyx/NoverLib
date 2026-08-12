@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from functools import partial
 from importlib import import_module
 from threading import RLock
 from typing import Any, TypeVar, cast
@@ -1391,6 +1392,26 @@ class ChatRuntime:
             self._mark_unavailable((ChatFeature.BADGES, ChatFeature.NAME_COLOR), error)
         else:
             self._mark_available(ChatFeature.BADGES, ChatFeature.NAME_COLOR)
+        try:
+            profile_owner = find_class("org.telegram.ui.ProfileActivity")
+            profile_created = self.plugin.hook_all_methods(
+                profile_owner,
+                "createView",
+                priority=80,
+                after=self._after_profile_created,
+            )
+            profile_destroyed = self.plugin.hook_all_methods(
+                profile_owner,
+                "onFragmentDestroy",
+                priority=80,
+                before=self._before_profile_destroyed,
+            )
+            if not profile_created or not profile_destroyed:
+                raise RegisterError("ProfileActivity lifecycle hooks returned no registrations")
+        except Exception as error:
+            self._mark_unavailable((ChatFeature.PROFILE,), error)
+        else:
+            self._mark_available(ChatFeature.PROFILE)
 
     def _after_chat_created(self, param: Any) -> None:
         # createView вернул view значит декорации уже можно трогать
@@ -1440,6 +1461,58 @@ class ChatRuntime:
                 state.context.account,
                 state.context,
                 self.at(state.context.account, state.context.dialog_id),
+            ),
+        )
+
+    def _after_profile_created(self, param: Any) -> None:
+        activity = param.thisObject
+
+        def apply() -> None:
+            dialog_id = int(activity.getDialogId())
+            if dialog_id <= 0:
+                return
+            account = self._account_of(activity)
+            module = import_module("org.telegram.messenger")
+            user = module.MessagesController.getInstance(account).getUser(dialog_id)
+            context = ProfileContext(
+                ProfileKey(account, dialog_id),
+                activity,
+                user,
+                self._maybe_field(activity, "userInfo"),
+                {"account": account, "userId": dialog_id, "user": user, "fragment": activity},
+            )
+            old = self._profile_views.pop(id(activity), None)
+            if old is not None:
+                self._restore_profile_view(old)
+            state = _ProfileViewState(activity, context)
+            self._profile_views[id(activity)] = state
+            self._apply_profile_view(state)
+            self._emit(
+                ChatEventKind.PROFILE_OPEN,
+                ProfileAction(
+                    self.plugin,
+                    ChatEventKind.PROFILE_OPEN.value,
+                    account,
+                    context,
+                    self.profile.at(account, dialog_id),
+                ),
+            )
+
+        self._guard(ChatFeature.PROFILE, apply)
+
+    def _before_profile_destroyed(self, param: Any) -> None:
+        state = self._profile_views.pop(id(param.thisObject), None)
+        if state is None:
+            return
+        self._restore_profile_view(state)
+        self._emit(
+            ChatEventKind.PROFILE_CLOSE,
+            ProfileAction(
+                self.plugin,
+                ChatEventKind.PROFILE_CLOSE.value,
+                state.context.account,
+                state.context,
+                self.profile.at(state.context.account, state.context.user_id),
             ),
         )
 
@@ -1702,6 +1775,7 @@ class ChatRuntime:
                 restore()
             except Exception as error:
                 self.plugin.log(f"NoverLib profile restore failed: {error}")
+        state.restores.clear()
 
     def _rollback_fake(self, live: _LiveFake) -> None:
         for rollback in reversed(live.rollback):
@@ -1911,7 +1985,7 @@ class ChatRuntime:
     def _refresh_profile_now(self, key: ProfileKey) -> None:
         for state in self._profile_views.values():
             if state.context.key == key:
-                self._apply_profile_view(state)
+                self._guard(ChatFeature.PROFILE, partial(self._apply_profile_view, state))
 
     def _apply_wallpaper(self, state: _ActivityState) -> None:
         if state.wallpaper_applied:
@@ -2006,7 +2080,89 @@ class ChatRuntime:
             raise
 
     def _apply_profile_view(self, state: _ProfileViewState) -> None:
-        del state
+        self._restore_profile_view(state)
+        person = self._get_person_profile(state.context.key)
+        if not _person_has_values(person):
+            return
+        activity = state.activity
+        names = self._maybe_field(activity, "nameTextView")
+        statuses = self._maybe_field(activity, "onlineTextView")
+        name_views = tuple(item for item in self._java_items(names) if item is not None)
+        status_views = tuple(item for item in self._java_items(statuses) if item is not None)
+        if not name_views:
+            raise StateError("ProfileActivity nameTextView is unavailable")
+
+        # профиль обновляет две копии имени потому что одна схлопнутая а другая большая
+        # я сначала подумал дубль но нет это как фрирен и мимик обе выглядят безобидно
+        # пропустиш вторую и при скролле клеймо телепортируется в иной мир
+        for view in name_views:
+            old_text = self._read_view_text(view)
+            old_color = self._read_text_color(view)
+            state.restores.append(
+                partial(self._restore_profile_text, view, old_text, old_color)
+            )
+            text = str(old_text or "")
+            if person.badge is not None:
+                text = self._profile_badge_text(text, person.badge)
+            if person.name_color is not None:
+                view.setTextColor(_java_color(person.name_color))
+            view.setText(text)
+
+        if person.local_status is not None:
+            if not status_views:
+                raise StateError("ProfileActivity onlineTextView is unavailable")
+            for view in status_views:
+                old_text = self._read_view_text(view)
+                old_color = self._read_text_color(view)
+                state.restores.append(
+                    partial(self._restore_profile_text, view, old_text, old_color)
+                )
+                view.setText(person.local_status)
+
+        if person.header_color is not None:
+            top = self._maybe_field(activity, "topView")
+            if top is None:
+                raise StateError("ProfileActivity topView is unavailable")
+            old_color = self._maybe_field(top, "currentColor")
+            if old_color is None:
+                old_color = self._maybe_field(activity, "actionBarBackgroundColor")
+            if old_color is None:
+                raise StateError("ProfileActivity header color is unavailable")
+            state.restores.append(partial(top.setBackgroundColor, old_color))
+            top.setBackgroundColor(_java_color(person.header_color))
+
+        # фарфоровая кукла костюм показала сразу
+        # а этот профиль без invalidate будет ждать пока юзер пальцем сюжет протолкнет
+        fragment = getattr(activity, "fragmentView", None)
+        invalidator = getattr(fragment, "invalidate", None)
+        if callable(invalidator):
+            invalidator()
+
+    @staticmethod
+    def _restore_profile_text(view: Any, text: Any, color: Any) -> None:
+        view.setText(text)
+        if color is not None:
+            view.setTextColor(color)
+
+    @staticmethod
+    def _profile_badge_text(name: str, badge: ChatBadge) -> Any:
+        text_module = import_module("android.text")
+        styles = import_module("android.text.style")
+        value = text_module.SpannableStringBuilder(name)
+        value.append("  ")
+        start = int(value.length())
+        value.append(badge.text)
+        end = int(value.length())
+        flags = int(text_module.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        value.setSpan(styles.ForegroundColorSpan(_java_color(badge.text_color)), start, end, flags)
+        value.setSpan(
+            styles.BackgroundColorSpan(_java_color(badge.background_color)),
+            start,
+            end,
+            flags,
+        )
+        value.setSpan(styles.RelativeSizeSpan(0.78), start, end, flags)
+        return value
 
     def _notify_adapter(self, activity: Any) -> None:
         adapter = getattr(activity, "chatAdapter", None)
