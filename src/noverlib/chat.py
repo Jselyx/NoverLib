@@ -1712,7 +1712,187 @@ class ChatRuntime:
             self._notify_adapter(live.activity)
 
     def _show_fake(self, live: _LiveFake) -> None:
-        del live
+        if live.activity is not None:
+            return
+        state = next(
+            (
+                item
+                for item in self._activities.values()
+                if item.context.key == live.event.key
+            ),
+            None,
+        )
+        if state is None:
+            return
+        if live.event.kind is FakeMessageKind.NOTICE:
+            return
+        feature = (
+            ChatFeature.FAKE_CALLS
+            if live.event.kind is FakeMessageKind.CALL
+            else ChatFeature.FAKE_MESSAGES
+        )
+        self._guard(feature, lambda: self._insert_fake_message(state, live))
+
+    def _insert_fake_message(self, state: _ActivityState, live: _LiveFake) -> None:
+        activity = state.activity
+        if self._maybe_field(activity, "currentEncryptedChat") is not None:
+            raise StateError("local fake messages are unavailable in secret chats")
+        try:
+            message = self._build_fake_message(state, live.event)
+            messages = getattr(activity, "messages", None)
+            if messages is None:
+                messages = self._field(activity, "messages")
+            dictionaries = self._field(activity, "messagesDict")
+            by_id = self._java_array_item(dictionaries, 0)
+            by_days = self._field(activity, "messagesByDays")
+            by_days_sorted = self._field(activity, "messagesByDaysSorted")
+            if any(item is None for item in (messages, by_id, by_days, by_days_sorted)):
+                raise StateError("ChatActivity message containers are unavailable")
+
+            # телега хранит одну бумажку в трех шкафах
+            # город в котором меня нет хотя бы один таймлайн ломал а эти сразу все хотят
+            # после каждого шкафа оставляю путь назад иначе убийца опять учитель а виноваты мы
+            by_id.put(live.event.id, message)
+            live.rollback.append(lambda: by_id.remove(live.event.id))
+
+            day_key = message.dateKey
+            day_key_int = int(message.dateKeyInt)
+            day = by_days.get(day_key)
+            made_day = day is None
+            if made_day:
+                day = import_module("java.util").ArrayList()
+                by_days.put(day_key, day)
+                live.rollback.append(
+                    lambda: self._remove_day_if_empty(by_days, day_key, day)
+                )
+                by_days_sorted.put(day_key_int, day)
+                live.rollback.append(
+                    lambda: self._remove_day_if_same(by_days_sorted, day_key_int, day)
+                )
+            day.add(0, message)
+            live.rollback.append(lambda: day.remove(message))
+
+            messages.add(0, message)
+            live.rollback.append(lambda: messages.remove(message))
+            live.java_object = message
+            live.activity = activity
+            self._notify_adapter(activity)
+        except Exception:
+            # ахуеть четыре контейнера подряд вы че ебнулись там нахуй
+            # ой ладно раз один не принял значит всех актеров обратно в автобус
+            self._rollback_fake(live)
+            live.java_object = None
+            live.activity = None
+            raise
+
+    def _build_fake_message(self, state: _ActivityState, fake: FakeEvent) -> Any:
+        if fake.kind is FakeMessageKind.TEXT:
+            owner = find_class("org.telegram.tgnet.TLRPC$TL_message")()
+            owner.message = str(fake.payload["text"])
+            media_type = find_class("org.telegram.tgnet.TLRPC$TL_messageMediaEmpty")
+            owner.media = media_type()
+        else:
+            owner = find_class("org.telegram.tgnet.TLRPC$TL_messageService")()
+            owner.action = self._fake_action(fake)
+        owner.id = fake.id
+        owner.date = int(fake.payload.get("timestamp", fake.created_at))
+        owner.dialog_id = fake.key.dialog_id
+        owner.out = bool(fake.payload.get("outgoing", False))
+        owner.unread = not owner.out
+        owner.media_unread = False
+        owner.send_state = 0
+        owner.peer_id = self._dialog_peer(state)
+        from_user_id = fake.payload.get("from_user_id")
+        if from_user_id is None and owner.out:
+            from_user_id = self._self_user_id(fake.key.account)
+        if from_user_id is not None:
+            owner.from_id = self._user_peer(int(from_user_id))
+            owner.flags = int(owner.flags) | 256
+        reply_to = fake.payload.get("reply_to")
+        if reply_to is not None:
+            header = find_class("org.telegram.tgnet.TLRPC$TL_messageReplyHeader")()
+            header.reply_to_msg_id = int(reply_to)
+            owner.reply_to = header
+            owner.flags = int(owner.flags) | 8
+        message_type = find_class("org.telegram.messenger.MessageObject")
+        message = message_type(fake.key.account, owner, True, False)
+        # lastStableId трогать не буду там общий счетчик на все живое
+        # у нас отрицательный id уже паспорт так что просто перевернул и пошел
+        message.stableId = abs(fake.id)
+        return message
+
+    def _fake_action(self, fake: FakeEvent) -> Any:
+        if fake.kind is FakeMessageKind.SERVICE:
+            action = find_class("org.telegram.tgnet.TLRPC$TL_messageActionCustomAction")()
+            action.message = str(fake.payload["text"])
+            return action
+        state = FakeCallState(str(fake.payload["state"]))
+        if state is FakeCallState.RINGING:
+            # звонок который еще звонит историческим звонком быть не может
+            # телега такого зверя не рисует ну и хуй с ней дадим сервисную сцену
+            action = find_class("org.telegram.tgnet.TLRPC$TL_messageActionCustomAction")()
+            action.message = "Входящий видеозвонок" if fake.payload["video"] else "Входящий звонок"
+            return action
+        action = find_class("org.telegram.tgnet.TLRPC$TL_messageActionPhoneCall")()
+        action.call_id = abs(fake.id)
+        action.video = bool(fake.payload["video"])
+        duration = int(fake.payload["duration"])
+        if duration:
+            action.duration = duration
+            action.flags = int(action.flags) | 2
+        reasons = {
+            FakeCallState.MISSED: "TL_phoneCallDiscardReasonMissed",
+            FakeCallState.DECLINED: "TL_phoneCallDiscardReasonBusy",
+            FakeCallState.ENDED: "TL_phoneCallDiscardReasonHangup",
+        }
+        action.reason = find_class(f"org.telegram.tgnet.TLRPC${reasons[state]}")()
+        action.flags = int(action.flags) | 1
+        return action
+
+    def _dialog_peer(self, state: _ActivityState) -> Any:
+        dialog_id = state.context.dialog_id
+        if dialog_id > 0:
+            return self._user_peer(dialog_id)
+        chat_id = abs(dialog_id)
+        current_chat = self._maybe_field(state.activity, "currentChat")
+        class_name = ""
+        if current_chat is not None:
+            class_name = str(current_chat.getClass().getSimpleName()).lower()
+        if "channel" in class_name:
+            peer = find_class("org.telegram.tgnet.TLRPC$TL_peerChannel")()
+            peer.channel_id = chat_id
+            return peer
+        peer = find_class("org.telegram.tgnet.TLRPC$TL_peerChat")()
+        peer.chat_id = chat_id
+        return peer
+
+    @staticmethod
+    def _user_peer(user_id: int) -> Any:
+        peer = find_class("org.telegram.tgnet.TLRPC$TL_peerUser")()
+        peer.user_id = user_id
+        return peer
+
+    @staticmethod
+    def _self_user_id(account: int) -> int:
+        module = import_module("org.telegram.messenger")
+        return int(module.UserConfig.getInstance(account).getClientUserId())
+
+    @staticmethod
+    def _java_array_item(values: Any, index: int) -> Any:
+        try:
+            return values[index]
+        except (TypeError, KeyError, IndexError):
+            return values.get(index)
+
+    @staticmethod
+    def _remove_day_if_empty(owner: Any, key: Any, day: Any) -> None:
+        if day.isEmpty() and owner.get(key) == day:
+            owner.remove(key)
+
+    @staticmethod
+    def _remove_day_if_same(owner: Any, key: Any, day: Any) -> None:
+        if owner.get(key) == day:
+            owner.remove(key)
 
     def _refresh_chat_now(self, key: ChatKey) -> None:
         for state in self._activities.values():
