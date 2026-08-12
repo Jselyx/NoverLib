@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from importlib import import_module
 from threading import RLock
 from typing import Any, TypeVar, cast
 
@@ -433,6 +434,7 @@ class _CellVisual:
     badge_width: float = 0.0
     outgoing: bool = False
     old_name_color: int | None = None
+    name_status_width: float = 0.0
 
 
 def _add_chat_info(function: F, info: ChatHandlerInfo) -> F:
@@ -1364,6 +1366,26 @@ class ChatRuntime:
             self._mark_unavailable(lifecycle, error)
         else:
             self._mark_available(*lifecycle)
+        try:
+            cell_owner = find_class("org.telegram.ui.Cells.ChatMessageCell")
+            bound = self.plugin.hook_all_methods(
+                cell_owner,
+                "setMessageObject",
+                priority=85,
+                after=self._after_cell_bound,
+            )
+            drawn = self.plugin.hook_all_methods(
+                cell_owner,
+                "drawNamesLayout",
+                priority=85,
+                after=self._after_names_drawn,
+            )
+            if not bound or not drawn:
+                raise RegisterError("ChatMessageCell hooks returned no registrations")
+        except Exception as error:
+            self._mark_unavailable((ChatFeature.BADGES, ChatFeature.NAME_COLOR), error)
+        else:
+            self._mark_available(ChatFeature.BADGES, ChatFeature.NAME_COLOR)
 
     def _after_chat_created(self, param: Any) -> None:
         # createView вернул view значит декорации уже можно трогать
@@ -1415,6 +1437,227 @@ class ChatRuntime:
                 self.at(state.context.account, state.context.dialog_id),
             ),
         )
+
+    def _after_cell_bound(self, param: Any) -> None:
+        cell = param.thisObject
+        self._guard(ChatFeature.BADGES, lambda: self._bind_cell_visual(cell))
+
+    def _bind_cell_visual(self, cell: Any) -> None:
+        message = cell.getMessageObject()
+        if message is None:
+            self._cells.pop(id(cell), None)
+            return
+        account = _as_int(getattr(message, "currentAccount", 0), "account")
+        dialog_id = _as_int(message.getDialogId(), "dialog_id")
+        author_id = abs(_as_int(message.getFromChatId(), "author_id"))
+        if author_id == 0:
+            self._cells.pop(id(cell), None)
+            return
+        key = ChatKey(account, dialog_id)
+        chat_profile = self._get_chat_profile(key)
+        person = self._get_person_profile(ProfileKey(account, author_id))
+        badge = chat_profile.badges.get(author_id) or person.badge
+        alias = chat_profile.aliases.get(author_id)
+        name_color = person.name_color
+        if self._is_self(account, author_id) and chat_profile.self_name_color is not None:
+            name_color = chat_profile.self_name_color
+        visual = _CellVisual(
+            key,
+            author_id,
+            badge,
+            outgoing=bool(message.isOutOwner()),
+        )
+        self._cells[id(cell)] = visual
+        if badge is not None or alias is not None or name_color is not None:
+            self._rebuild_name_layout(cell, visual, alias, name_color)
+        context = ChatContext(
+            key,
+            message=message,
+            user_id=author_id,
+            raw={"cell": cell, "message": message},
+        )
+        self._emit(
+            ChatEventKind.CELL,
+            ChatCellEvent(
+                self.plugin,
+                ChatEventKind.CELL.value,
+                account,
+                context,
+                self.at(account, dialog_id),
+                cell,
+                author_id,
+                bool(message.isOutOwner()),
+            ),
+        )
+
+    def _rebuild_name_layout(
+        self,
+        cell: Any,
+        visual: _CellVisual,
+        alias: str | None,
+        name_color: int | None,
+    ) -> None:
+        old_layout = self._field(cell, "nameLayout")
+        if old_layout is None or int(old_layout.getLineCount()) == 0:
+            return
+        text_module = import_module("android.text")
+        style_module = import_module("android.text.style")
+        theme = import_module("org.telegram.ui.ActionBar").Theme
+        density = float(cell.getResources().getDisplayMetrics().density)
+        paint = theme.chat_namePaint
+        source = alias or str(self._field(cell, "currentNameString") or old_layout.getText())
+        source = source.replace("\n", " ").replace("\u200f", " ")
+        span = text_module.SpannableString(source)
+        if name_color is not None:
+            span.setSpan(
+                style_module.ForegroundColorSpan(_java_color(name_color)),
+                0,
+                len(source),
+                33,
+            )
+        badge_width = 0.0
+        display_badge = None
+        if visual.badge is not None:
+            badge_width, display_badge = self._fit_badge(
+                visual.badge.text,
+                paint,
+                max(0.0, float(old_layout.getWidth()) - _px(34, density)),
+                density,
+            )
+        old_limit = float(old_layout.getWidth())
+        reserved = badge_width + (_px(6, density) if display_badge is not None else 0.0)
+        new_limit = max(_px(24, density), old_limit - reserved)
+        ellipsized = text_module.TextUtils.ellipsize(
+            span,
+            paint,
+            new_limit,
+            text_module.TextUtils.TruncateAt.END,
+        )
+        # имя уже один раз посчитали и даже успели обрезать
+        # теперь я такой сатору вернулся на две строки назад и говорю там еще клеймо было
+        # учителя угадывать не надо он в private поле лежит
+        new_layout = text_module.StaticLayout(
+            ellipsized,
+            paint,
+            int(new_limit + _px(2, density)),
+            text_module.Layout.Alignment.ALIGN_NORMAL,
+            1.0,
+            0.0,
+            False,
+        )
+        old_line_width = int(self._field(cell, "nameLayoutWidth") or 0)
+        old_name_width = int(self._field(cell, "nameWidth") or old_line_width)
+        new_line_width = math.ceil(float(new_layout.getLineWidth(0)))
+        self._set_field(cell, "nameLayout", new_layout)
+        self._set_field(cell, "nameLayoutWidth", new_line_width)
+        self._set_field(
+            cell,
+            "nameWidth",
+            max(0, old_name_width - old_line_width + new_line_width + int(reserved)),
+        )
+        visual.display_badge = display_badge
+        visual.badge_width = badge_width
+        visual.name_status_width = (
+            _px(20, density) if self._field(cell, "currentNameStatus") is not None else 0.0
+        )
+
+    def _fit_badge(
+        self,
+        text: str,
+        name_paint: Any,
+        max_width: float,
+        density: float,
+    ) -> tuple[float, str | None]:
+        paint_type = import_module("android.graphics").Paint
+        paint = paint_type(1)
+        paint.setTextSize(max(_px(9, density), float(name_paint.getTextSize()) * 0.72))
+        horizontal = _px(7, density)
+        room = min(_px(150, density), max_width)
+        if room < _px(28, density):
+            return 0.0, None
+        text_module = import_module("android.text")
+        shortened = str(
+            text_module.TextUtils.ellipsize(
+                text,
+                paint,
+                max(1.0, room - horizontal * 2),
+                text_module.TextUtils.TruncateAt.END,
+            )
+        )
+        if not shortened:
+            return 0.0, None
+        return float(paint.measureText(shortened)) + horizontal * 2, shortened
+
+    def _after_names_drawn(self, param: Any) -> None:
+        cell = param.thisObject
+        visual = self._cells.get(id(cell))
+        if visual is None or visual.badge is None or visual.display_badge is None:
+            return
+        self._guard(ChatFeature.BADGES, lambda: self._draw_badge(cell, param.args[0], visual))
+
+    def _draw_badge(self, cell: Any, canvas: Any, visual: _CellVisual) -> None:
+        badge = visual.badge
+        text = visual.display_badge
+        if badge is None or text is None:
+            return
+        graphics = import_module("android.graphics")
+        density = float(cell.getResources().getDisplayMetrics().density)
+        name_x = float(self._field(cell, "nameX") or 0.0)
+        name_y = float(self._field(cell, "nameY") or 0.0)
+        name_width = float(self._field(cell, "nameLayoutWidth") or 0.0)
+        left = name_x + name_width + visual.name_status_width + _px(4, density)
+        top = name_y - _px(1, density)
+        bottom = top + _px(17, density)
+        right = left + visual.badge_width
+        limit = self._badge_right_limit(cell, density)
+        if right > limit:
+            # роль админа справа уже сидит
+            # выкидывать ее ради своего надзирателя это прям синдзи решение
+            # клеймо лучше не выйдет в кадр чем разъебет канон группы
+            return
+        paint = graphics.Paint(1)
+        paint.setColor(_java_color(badge.background_color))
+        radius = _px(8.5, density)
+        canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint)
+        if badge.border_color is not None:
+            paint.setStyle(graphics.Paint.Style.STROKE)
+            paint.setStrokeWidth(max(1.0, density))
+            paint.setColor(_java_color(badge.border_color))
+            canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint)
+            paint.setStyle(graphics.Paint.Style.FILL)
+        paint.setColor(_java_color(badge.text_color))
+        paint.setTextSize(_px(10, density))
+        paint.setTypeface(import_module("android.graphics").Typeface.DEFAULT_BOLD)
+        text_width = float(paint.measureText(text))
+        baseline = top + (bottom - top - (paint.descent() + paint.ascent())) / 2
+        canvas.drawText(text, left + (visual.badge_width - text_width) / 2, baseline, paint)
+
+    def _badge_right_limit(self, cell: Any, density: float) -> float:
+        left = float(self._field(cell, "backgroundDrawableLeft") or 0.0)
+        width = float(self._field(cell, "backgroundDrawableRight") or cell.getWidth())
+        end = left + width - _px(11, density)
+        admin = self._field(cell, "adminLayout")
+        if admin is None or int(admin.getLineCount()) == 0:
+            return end
+        admin_width = float(admin.getLineWidth(0))
+        if bool(self._field(cell, "adminLayoutIsAdmin")):
+            admin_width += _px(6, density)
+        return end - admin_width - _px(5, density)
+
+    @staticmethod
+    def _field(instance: Any, name: str) -> Any:
+        return import_module("hook_utils").get_private_field(instance, name)
+
+    @staticmethod
+    def _set_field(instance: Any, name: str, value: Any) -> None:
+        result = import_module("hook_utils").set_private_field(instance, name, value)
+        if result is False:
+            raise StateError(f"could not set Java field {name}")
+
+    @staticmethod
+    def _is_self(account: int, user_id: int) -> bool:
+        module = import_module("org.telegram.messenger")
+        return int(module.UserConfig.getInstance(account).getClientUserId()) == user_id
 
     def _context_from_chat_activity(self, activity: Any) -> ChatContext:
         account = self._account_of(activity)
@@ -1680,3 +1923,12 @@ def _need_float(value: JsonValue, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a number")
     return float(value)
+
+
+def _px(dp: float, density: float) -> float:
+    return dp * density
+
+
+def _java_color(value: int) -> int:
+    normalized = value & 0xFFFFFFFF
+    return normalized if normalized < 0x80000000 else normalized - 0x100000000
