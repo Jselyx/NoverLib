@@ -380,6 +380,16 @@ class ChatFeatureStatus:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatHandlerStatus:
+    name: str
+    kind: ChatEventKind
+    calls: int
+    errors: int
+    disabled: bool
+    last_error: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class ChatHandlerInfo:
     kind: ChatEventKind
     text: str | None = None
@@ -964,6 +974,19 @@ class ChatRuntime:
                 state.reason,
             )
             for state in self._features.values()
+        )
+
+    def handler_status(self) -> tuple[ChatHandlerStatus, ...]:
+        return tuple(
+            ChatHandlerStatus(
+                state.name,
+                state.info.kind,
+                state.calls,
+                state.errors,
+                state.disabled,
+                state.last_error,
+            )
+            for state in self._handlers
         )
 
     def require(self, *features: ChatFeature) -> None:
@@ -1804,14 +1827,33 @@ class ChatRuntime:
     def _badge_right_limit(self, cell: Any, density: float) -> float:
         left = float(self._field(cell, "backgroundDrawableLeft") or 0.0)
         width = float(self._field(cell, "backgroundDrawableRight") or cell.getWidth())
-        end = left + width - _px(11, density)
         admin = self._field(cell, "adminLayout")
         if admin is None or int(admin.getLineCount()) == 0:
-            return end
+            return self._badge_text_limit(left, width, 0.0, False, density)
         admin_width = float(admin.getLineWidth(0))
-        if bool(self._field(cell, "adminLayoutIsAdmin")):
-            admin_width += _px(6, density)
-        return end - admin_width - _px(5, density)
+        return self._badge_text_limit(
+            left,
+            width,
+            admin_width,
+            bool(self._field(cell, "adminLayoutIsAdmin")),
+            density,
+        )
+
+    @staticmethod
+    def _badge_text_limit(
+        bubble_left: float,
+        bubble_width: float,
+        role_width: float,
+        role_is_admin: bool,
+        density: float,
+    ) -> float:
+        end = bubble_left + bubble_width - _px(11, density)
+        if role_width <= 0:
+            return end
+        # admin получает еще свой отступ и только потом я считаю остатки
+        # клеймо тут гость а не оши но ко который забыл главную цель и занял весь сезон
+        extra = _px(6, density) if role_is_admin else 0.0
+        return end - role_width - extra - _px(5, density)
 
     @staticmethod
     def _field(instance: Any, name: str) -> Any:
