@@ -1079,12 +1079,18 @@ class ChatRuntime:
             )
         return tuple(sorted(values, key=lambda event: event.created_at))
 
-    def clear_fakes(self, key: ChatKey | None = None) -> int:
+    def clear_fakes(
+        self,
+        key: ChatKey | None = None,
+        *,
+        feature: ChatFeature | None = None,
+    ) -> int:
         with self._lock:
             ids = tuple(
                 fake_id
                 for fake_id, live in self._fakes.items()
                 if key is None or live.event.key == key
+                if feature is None or self._fake_feature(live.event) is feature
             )
         return sum(self.remove_fake(fake_id) for fake_id in ids)
 
@@ -1342,7 +1348,9 @@ class ChatRuntime:
             ChatFeature.FAKE_PRESENCE,
             ChatFeature.FAKE_READ_STATE,
         }:
-            self.clear_fakes()
+            # один актер три раза забыл реплику
+            # выгонять из павильона весь состав это уже продюсер оши но ко какой то
+            self.clear_fakes(feature=feature)
 
     def _guard(
         self,
@@ -2051,6 +2059,14 @@ class ChatRuntime:
             lambda: self._insert_fake_message(state, live),
             reraise=strict,
         )
+
+    @staticmethod
+    def _fake_feature(event: FakeEvent) -> ChatFeature:
+        if event.kind is FakeMessageKind.CALL:
+            return ChatFeature.FAKE_CALLS
+        if event.kind is FakeMessageKind.NOTICE:
+            return ChatFeature(str(event.payload["feature"]))
+        return ChatFeature.FAKE_MESSAGES
 
     def _insert_fake_message(self, state: _ActivityState, live: _LiveFake) -> None:
         activity = state.activity

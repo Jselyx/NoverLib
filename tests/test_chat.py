@@ -277,6 +277,25 @@ def test_three_feature_errors_isolate_only_that_direction() -> None:
     assert statuses[ChatFeature.HEADER].calls == 1
 
 
+def test_broken_fake_direction_does_not_clear_healthy_fakes() -> None:
+    plugin, _ = make_plugin()
+    runtime = plugin.chat
+    handle = runtime.at(0, 1)
+    message = handle.fake_message("остаюсь", from_user_id=2)
+    typing = handle.fake_typing(2, ttl=30)
+    runtime._mark_available(ChatFeature.FAKE_TYPING, ChatFeature.FAKE_MESSAGES)
+
+    def fail() -> None:
+        raise RuntimeError("typing умер")
+
+    for _ in range(3):
+        runtime._guard(ChatFeature.FAKE_TYPING, fail)
+
+    assert [event.id for event in handle.fakes()] == [message.id]
+    assert handle.remove_fake(typing.id) is False
+    plugin.tasks.stop_all(wait=True)
+
+
 def test_require_reports_unavailable_capability_on_desktop() -> None:
     plugin, _ = make_plugin()
     plugin.chat.load()
