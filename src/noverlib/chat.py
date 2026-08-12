@@ -2312,6 +2312,8 @@ class ChatRuntime:
             owner.remove(key)
 
     def _refresh_chat_now(self, key: ChatKey) -> None:
+        # refresh не пересоздает fragment он просто еще раз красит живой
+        # чист ты это дернул и потом телега такая ладно бем бем бем invalidate
         for state in self._activities.values():
             if state.context.key == key:
                 self._guard(ChatFeature.WALLPAPER, partial(self._apply_wallpaper, state))
@@ -2531,6 +2533,8 @@ class ChatRuntime:
     def _restore_wallpaper(self, state: _ActivityState) -> None:
         if not state.wallpaper_applied:
             return
+        # исходный drawable лежал тут все время тихо как мима у фрирен
+        # ща достаем пока новый чат не решил что это его семейная реликвия
         content = getattr(state.activity, "contentView", None)
         if content is None:
             content = self._maybe_field(state.activity, "contentView")
@@ -2550,6 +2554,8 @@ class ChatRuntime:
     def _restore_header(self, state: _ActivityState) -> None:
         if not state.header_applied:
             return
+        # subtitle мог быть настоящим онлайн статусом а не нашей фанфик репликой
+        # поэтому обе строки и оба цвета домой без вот этого ну почти вернул
         container = getattr(state.activity, "avatarContainer", None)
         if container is None:
             container = self._maybe_field(state.activity, "avatarContainer")
