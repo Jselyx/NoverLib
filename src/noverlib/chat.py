@@ -292,6 +292,14 @@ class ChatAction(Event, Mapping[str, Any]):
     def fragment(self) -> Any:
         return None if self.context is None else self.context.fragment
 
+    @property
+    def user_id(self) -> int | None:
+        return None if self.context is None else self.context.user_id
+
+    @property
+    def message(self) -> Any:
+        return None if self.context is None else self.context.message
+
 
 @dataclass(slots=True)
 class ProfileAction(Event, Mapping[str, Any]):
@@ -314,6 +322,18 @@ class ProfileAction(Event, Mapping[str, Any]):
         if self.context is None:
             raise StateError("profile action has no context")
         return self.context.user_id
+
+    @property
+    def user(self) -> Any:
+        return None if self.context is None else self.context.user
+
+    @property
+    def user_full(self) -> Any:
+        return None if self.context is None else self.context.user_full
+
+    @property
+    def fragment(self) -> Any:
+        return None if self.context is None else self.context.fragment
 
 
 @dataclass(slots=True)
@@ -488,6 +508,29 @@ class _ChatDecorators:
 
     def on_fake(self, function: F | None = None, *, max_errors: int = 3) -> Any:
         return self._event(ChatEventKind.FAKE, function, max_errors)
+
+    def message_action(
+        self,
+        text: str,
+        *,
+        item_id: str | None = None,
+        icon: str | None = None,
+        subtext: str | None = None,
+        condition: str | None = None,
+        priority: int = 0,
+        max_errors: int = 3,
+    ) -> Callable[[F], F]:
+        return self._action(
+            ChatEventKind.ACTION,
+            MenuPlace.MESSAGE,
+            text,
+            item_id,
+            icon,
+            subtext,
+            condition,
+            priority,
+            max_errors,
+        )
 
     @staticmethod
     def _event(kind: ChatEventKind, function: F | None, max_errors: int) -> Any:
@@ -1548,11 +1591,41 @@ class ChatRuntime:
         self._cells[id(cell)] = visual
         if badge is not None or alias is not None or name_color is not None:
             self._rebuild_name_layout(cell, visual, alias, name_color)
+        active = next(
+            (
+                state
+                for state in self._activities.values()
+                if state.context.key == key
+            ),
+            None,
+        )
+        fragment = None if active is None else active.activity
+        group = None if active is None else active.context.group
+        user = None
+        try:
+            module = import_module("org.telegram.messenger")
+            user = module.MessagesController.getInstance(account).getUser(author_id)
+        except Exception:
+            # ячейка уже есть а контроллер юзера не дал
+            # ну крч не будем отменять всю серию просто user останется none
+            pass
         context = ChatContext(
             key,
+            fragment=fragment,
+            user=user,
+            group=group,
             message=message,
             user_id=author_id,
-            raw={"cell": cell, "message": message},
+            raw={
+                "account": account,
+                "dialog_id": dialog_id,
+                "fragment": fragment,
+                "user": user,
+                "chat": group,
+                "userId": author_id,
+                "cell": cell,
+                "message": message,
+            },
         )
         self._emit(
             ChatEventKind.CELL,
@@ -1740,8 +1813,19 @@ class ChatRuntime:
     def _context_from_chat_activity(self, activity: Any) -> ChatContext:
         account = self._account_of(activity)
         dialog_id = _as_int(activity.getDialogId(), "dialog_id")
-        raw = {"account": account, "dialog_id": dialog_id, "fragment": activity}
-        return ChatContext(ChatKey(account, dialog_id), activity, raw=raw)
+        user = self._maybe_field(activity, "currentUser")
+        group = self._maybe_field(activity, "currentChat")
+        user_id = _optional_id(None, user)
+        raw = {
+            "account": account,
+            "dialog_id": dialog_id,
+            "fragment": activity,
+            "user": user,
+            "chat": group,
+            "userId": user_id,
+            "chatId": _optional_id(None, group),
+        }
+        return ChatContext(ChatKey(account, dialog_id), activity, user, group, user_id, raw=raw)
 
     def _record_feature_error(self, feature: ChatFeature, error: Exception) -> None:
         def fail() -> None:
