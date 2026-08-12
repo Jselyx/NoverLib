@@ -25,4 +25,7 @@ All notable changes will be documented here. The format follows Keep a Changelog
 - Desktop plugin and Xposed test harness.
 - Project generator, static checker, vendor tree, deterministic zip and single-file bundle.
 - ADB forwarding and ExteraGram development-server client.
+- Chat and profile tools for per-account wallpapers, badges, aliases, colors and headers.
+- Local-only fake messages, service events, calls, typing, presence and read states with TTL.
+- Typed chat/profile actions and events plus per-feature three-error isolation.
 - Russian guides, English API reference and complete control examples.
