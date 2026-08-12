@@ -19,6 +19,8 @@ if vendor.is_dir() and str(vendor) not in sys.path:
 
 from noverlib import (  # noqa: E402
     Call,
+    ChatAction,
+    ChatOpen,
     Event,
     Header,
     MenuClick,
@@ -27,6 +29,7 @@ from noverlib import (  # noqa: E402
     SendEvent,
     Settings,
     Switch,
+    chat,
     java,
     menu,
     on,
@@ -55,6 +58,10 @@ class NoverLibSmokePlugin(NoverPlugin):
         state = self.state(defaults={"loads": 0})
         state["loads"] = int(state["loads"]) + 1
         self.log(f"NOVER_SMOKE_READY loads={state['loads']}")
+        capabilities = ",".join(
+            f"{item.feature.value}:{int(item.available)}" for item in self.chat.capabilities()
+        )
+        self.log(f"NOVER_SMOKE_CHAT_CAPS {capabilities}")
 
     @on.unload
     def unload(self, event: Event) -> None:
@@ -71,6 +78,19 @@ class NoverLibSmokePlugin(NoverPlugin):
     def menu_probe(self, event: MenuClick) -> None:
         self.ui.success("NoverLib smoke is alive", fragment=event.get("fragment"))
         self.log("NOVER_SMOKE_MENU")
+
+    @chat.action("NoverLib chat smoke", item_id="noverlib_chat_smoke")
+    def chat_probe(self, event: ChatAction) -> None:
+        if event.handle is None:
+            return
+        event.handle.set_header(subtitle="NoverLib chat smoke")
+        event.handle.fake_service("NoverLib local service", ttl=5)
+        self.log(f"NOVER_SMOKE_CHAT_ACTION dialog={event.dialog_id}")
+
+    @chat.on_open
+    def chat_opened(self, event: ChatOpen) -> None:
+        if event.handle is not None:
+            self.log(f"NOVER_SMOKE_CHAT_OPEN dialog={event.handle.dialog_id}")
 
     @xposed.after(is_main_app, optional=True)
     def xposed_probe(self, call: Call) -> None:
