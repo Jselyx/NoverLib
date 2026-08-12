@@ -419,6 +419,7 @@ class _ActivityState:
     original_subtitle: Any = None
     original_title_color: Any = None
     original_subtitle_color: Any = None
+    read_bases: dict[int, tuple[Any, bool, bool, int]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -1348,6 +1349,7 @@ class ChatRuntime:
             ChatFeature.FAKE_CALLS,
             ChatFeature.FAKE_TYPING,
             ChatFeature.FAKE_PRESENCE,
+            ChatFeature.FAKE_READ_STATE,
         )
         try:
             owner = find_class("org.telegram.ui.ChatActivity")
@@ -1688,7 +1690,7 @@ class ChatRuntime:
     def _restore_activity(self, state: _ActivityState) -> None:
         # макия сто лет растила девочку чтоб потом все равно ее отпустить
         # а мы тут view на один чат одолжили и некоторые уже решили что он наш навсегда
-        for restore in (self._restore_header, self._restore_wallpaper):
+        for restore in (self._restore_read_state, self._restore_header, self._restore_wallpaper):
             try:
                 restore(state)
             except Exception as error:
@@ -1725,6 +1727,10 @@ class ChatRuntime:
         if state is None:
             return
         if live.event.kind is FakeMessageKind.NOTICE:
+            feature = ChatFeature(str(live.event.payload["feature"]))
+            live.activity = state.activity
+            live.rollback.append(lambda: self._refresh_fake_notices(state))
+            self._guard(feature, lambda: self._refresh_fake_notices(state))
             return
         feature = (
             ChatFeature.FAKE_CALLS
@@ -1899,6 +1905,7 @@ class ChatRuntime:
             if state.context.key == key:
                 self._apply_wallpaper(state)
                 self._apply_header(state)
+                self._apply_read_notices(state)
                 self._notify_adapter(state.activity)
 
     def _refresh_profile_now(self, key: ProfileKey) -> None:
@@ -1960,7 +1967,8 @@ class ChatRuntime:
         if state.header_applied:
             self._restore_header(state)
         header = self._get_chat_profile(state.context.key).header
-        if header is None:
+        notice = self._latest_header_notice(state.context.key)
+        if header is None and notice is None:
             return
         container = getattr(state.activity, "avatarContainer", None)
         if container is None:
@@ -1980,14 +1988,16 @@ class ChatRuntime:
 
         state.header_applied = True
         try:
-            if header.title is not None:
+            if header is not None and header.title is not None:
                 title.setText(header.title)
-            if header.subtitle is not None:
+            if header is not None and header.subtitle is not None:
                 subtitle.setText(header.subtitle)
-            if header.title_color is not None:
+            if header is not None and header.title_color is not None:
                 title.setTextColor(_java_color(header.title_color))
-            if header.subtitle_color is not None:
+            if header is not None and header.subtitle_color is not None:
                 subtitle.setTextColor(_java_color(header.subtitle_color))
+            if notice is not None:
+                subtitle.setText(self._notice_text(notice.event))
             container.invalidate()
         except Exception:
             # алья по русски спалилась и сразу откатилась назад
@@ -2050,6 +2060,109 @@ class ChatRuntime:
             if callable(invalidator):
                 invalidator()
         state.header_applied = False
+
+    @staticmethod
+    def _restore_read_state(state: _ActivityState) -> None:
+        for owner, unread, media_unread, send_state in state.read_bases.values():
+            owner.unread = unread
+            owner.media_unread = media_unread
+            owner.send_state = send_state
+        state.read_bases.clear()
+
+    def _refresh_fake_notices(self, state: _ActivityState) -> None:
+        self._apply_header(state)
+        self._apply_read_notices(state)
+        self._notify_adapter(state.activity)
+
+    def _latest_header_notice(self, key: ChatKey) -> _LiveFake | None:
+        matches = (
+            live
+            for live in self._fakes.values()
+            if live.event.key == key
+            and live.event.kind is FakeMessageKind.NOTICE
+            and live.event.payload.get("feature")
+            in {ChatFeature.FAKE_TYPING.value, ChatFeature.FAKE_PRESENCE.value}
+        )
+        return max(matches, key=lambda live: live.event.created_at, default=None)
+
+    @staticmethod
+    def _notice_text(event: FakeEvent) -> str:
+        feature = ChatFeature(str(event.payload["feature"]))
+        if feature is ChatFeature.FAKE_TYPING:
+            actions = {
+                "typing": "печатает...",
+                "recording": "записывает голосовое...",
+                "uploading": "отправляет файл...",
+                "choosing_sticker": "выбирает стикер...",
+                "playing": "играет...",
+            }
+            action = str(event.payload.get("action", "typing"))
+            return actions.get(action, action)
+        custom = event.payload.get("text")
+        if custom is not None:
+            return str(custom)
+        return "в сети" if bool(event.payload.get("online", True)) else "не в сети"
+
+    def _apply_read_notices(self, state: _ActivityState) -> None:
+        # сначала возвращаю канон потом поверх ставлю оставшиеся фейки
+        # иначе два read state сцепятся как две концовки евангелиона и хуй поймеш где база
+        for message_id, (owner, unread, media_unread, send_state) in tuple(
+            state.read_bases.items()
+        ):
+            del message_id
+            owner.unread = unread
+            owner.media_unread = media_unread
+            owner.send_state = send_state
+        state.read_bases.clear()
+        notices: dict[int, FakeEvent] = {}
+        for live in self._fakes.values():
+            event = live.event
+            if (
+                event.key != state.context.key
+                or event.kind is not FakeMessageKind.NOTICE
+                or event.payload.get("feature") != ChatFeature.FAKE_READ_STATE.value
+            ):
+                continue
+            message_id = int(event.payload["message_id"])
+            current = notices.get(message_id)
+            if current is None or current.created_at <= event.created_at:
+                notices[message_id] = event
+        if not notices:
+            return
+        messages = getattr(state.activity, "messages", None)
+        if messages is None:
+            messages = self._maybe_field(state.activity, "messages")
+        for message in self._java_items(messages):
+            getter = getattr(message, "getId", None)
+            if not callable(getter):
+                continue
+            message_id = int(getter())
+            notice_event = notices.get(message_id)
+            if notice_event is None:
+                continue
+            owner = message.messageOwner
+            state.read_bases[message_id] = (
+                owner,
+                bool(owner.unread),
+                bool(owner.media_unread),
+                int(owner.send_state),
+            )
+            owner.unread = not bool(notice_event.payload["read"])
+            owner.media_unread = not bool(notice_event.payload["read"])
+            owner.send_state = 0 if bool(notice_event.payload["delivered"]) else 1
+
+    @staticmethod
+    def _java_items(values: Any) -> Iterator[Any]:
+        if values is None:
+            return
+        try:
+            yield from values
+            return
+        except TypeError:
+            pass
+        size = int(values.size())
+        for index in range(size):
+            yield values.get(index)
 
     def _wallpaper_bitmap(self, content: Any, wallpaper: ChatWallpaper) -> Any:
         graphics = import_module("android.graphics")
