@@ -17,6 +17,7 @@ from noverlib._host import (
     make_intent_info,
     make_menu_item,
 )
+from noverlib.chat import ChatEventKind, ChatRuntime
 from noverlib.client import Client
 from noverlib.compat import HOST, Feature, HostInfo
 from noverlib.contracts import (
@@ -196,6 +197,8 @@ class NoverPlugin(HostBasePlugin):
         super().__init__()
         self._nover_disabled_groups: set[str] = set()
         self.settings = self.settings_type(self)
+        self.chat = ChatRuntime(self)
+        self.profile = self.chat.profile
         self._nover_handlers = self._find_handlers()
         self._nover_xposed = self._find_xposed()
         self._nover_integrations = self._find_integrations()
@@ -212,6 +215,7 @@ class NoverPlugin(HostBasePlugin):
         self._register_host_hooks()
         self._register_xposed_hooks()
         self._register_integrations()
+        self.chat.load()
         self._run_lifecycle(HookKind.LOAD, strict=True)
         self._nover_loaded = True
 
@@ -219,6 +223,7 @@ class NoverPlugin(HostBasePlugin):
         try:
             self._run_lifecycle(HookKind.UNLOAD, strict=False)
         finally:
+            self.chat.unload()
             self.tasks.stop_all()
             self._nover_loaded = False
 
@@ -560,7 +565,15 @@ class NoverPlugin(HostBasePlugin):
 
     def _register_menu(self, state: IntegrationState, info: MenuInfo) -> None:
         def callback(context: dict[str, Any]) -> None:
-            event = MenuClick(plugin=self, name=state.name, context=context)
+            chat_info = self.chat.action_info(state.function, info)
+            if chat_info is None:
+                event: Event = MenuClick(plugin=self, name=state.name, context=context)
+            else:
+                event = self.chat.make_action(
+                    state.name,
+                    context,
+                    profile=chat_info.kind is ChatEventKind.PROFILE_ACTION,
+                )
             self._call_integration(state, event)
 
         data = make_menu_item(

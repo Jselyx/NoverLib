@@ -1,0 +1,1503 @@
+"""Chat and profile tools for exteraGram plugins."""
+
+from __future__ import annotations
+
+import math
+import os
+import time
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from threading import RLock
+from typing import Any, TypeVar, cast
+
+from noverlib._host import ANDROID_HOST
+from noverlib.contracts import Event
+from noverlib.errors import RegisterError, StateError
+from noverlib.integrations import MenuInfo, MenuPlace, menu
+from noverlib.storage import JsonValue, StateStore
+
+F = TypeVar("F", bound=Callable[..., Any])
+CHAT_ATTR = "__nover_chat_handlers__"
+CHAT_STATE_VERSION = 1
+_FAKE_ID_START = -2_000_000_000
+
+
+class ChatFeature(StrEnum):
+    WALLPAPER = "wallpaper"
+    BADGES = "badges"
+    NAME_COLOR = "name_color"
+    HEADER = "header"
+    FAKE_MESSAGES = "fake_messages"
+    FAKE_CALLS = "fake_calls"
+    FAKE_TYPING = "fake_typing"
+    FAKE_PRESENCE = "fake_presence"
+    FAKE_READ_STATE = "fake_read_state"
+    PROFILE = "profile"
+
+
+class FakeMessageKind(StrEnum):
+    TEXT = "text"
+    SERVICE = "service"
+    CALL = "call"
+    NOTICE = "notice"
+
+
+class FakeCallState(StrEnum):
+    RINGING = "ringing"
+    MISSED = "missed"
+    DECLINED = "declined"
+    ENDED = "ended"
+
+
+class WallpaperScale(StrEnum):
+    CROP = "crop"
+    FIT = "fit"
+    STRETCH = "stretch"
+
+
+class ChatEventKind(StrEnum):
+    ACTION = "action"
+    OPEN = "open"
+    CLOSE = "close"
+    CELL = "cell"
+    FAKE = "fake"
+    PROFILE_ACTION = "profile_action"
+    PROFILE_OPEN = "profile_open"
+    PROFILE_CLOSE = "profile_close"
+
+
+@dataclass(frozen=True, slots=True)
+class ChatKey:
+    account: int
+    dialog_id: int
+
+    def __post_init__(self) -> None:
+        if isinstance(self.account, bool) or not isinstance(self.account, int):
+            raise TypeError("account must be an int")
+        if self.account < 0:
+            raise ValueError("account cannot be negative")
+        if isinstance(self.dialog_id, bool) or not isinstance(self.dialog_id, int):
+            raise TypeError("dialog_id must be an int")
+        if self.dialog_id == 0:
+            raise ValueError("dialog_id cannot be zero")
+
+    @property
+    def state_key(self) -> str:
+        # два акка один диалог
+        # щас смешаем и получим звёздное дитя где цель дали в первой серии
+        # а потом до финала внезапно бизнес развивали
+        return f"{self.account}:{self.dialog_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileKey:
+    account: int
+    user_id: int
+
+    def __post_init__(self) -> None:
+        if isinstance(self.account, bool) or not isinstance(self.account, int):
+            raise TypeError("account must be an int")
+        if self.account < 0:
+            raise ValueError("account cannot be negative")
+        if isinstance(self.user_id, bool) or not isinstance(self.user_id, int):
+            raise TypeError("user_id must be an int")
+        if self.user_id <= 0:
+            raise ValueError("user_id must be positive")
+
+    @property
+    def state_key(self) -> str:
+        return f"{self.account}:{self.user_id}"
+
+
+def parse_color(value: int | str) -> int:
+    """Normalize an Android ARGB color from an integer or a hex string."""
+
+    # bool это int ага спасибо питон
+    # по такой логике синдзи тоже пилот потому что один раз сел в еву
+    # нет блять true не станет зеленым цветом
+    if isinstance(value, bool):
+        raise TypeError("color must be an int or #RRGGBB/#AARRGGBB string")
+    if isinstance(value, int):
+        if not -(1 << 31) <= value <= 0xFFFFFFFF:
+            raise ValueError("integer color must fit into 32 bits")
+        # андроид любит отрицательный цвет питон любит нормальное число
+        # я люблю чтоб наружу не вытекала их семейная драма
+        return value & 0xFFFFFFFF
+    if not isinstance(value, str):
+        raise TypeError("color must be an int or #RRGGBB/#AARRGGBB string")
+    raw = value.strip()
+    if not raw.startswith("#") or len(raw) not in {7, 9}:
+        raise ValueError("color must look like #RRGGBB or #AARRGGBB")
+    try:
+        parsed = int(raw[1:], 16)
+    except ValueError as error:
+        raise ValueError("color contains non-hexadecimal characters") from error
+    return parsed | 0xFF000000 if len(raw) == 7 else parsed
+
+
+@dataclass(frozen=True, slots=True)
+class ChatBadge:
+    text: str
+    text_color: int = 0xFFFFFFFF
+    background_color: int = 0xFF4CAF50
+    border_color: int | None = None
+
+    def __post_init__(self) -> None:
+        clean = " ".join(self.text.split())
+        if not clean:
+            raise ValueError("badge text cannot be empty")
+        if len(clean) > 64:
+            raise ValueError("badge text cannot be longer than 64 characters")
+        object.__setattr__(self, "text", clean)
+        object.__setattr__(self, "text_color", parse_color(self.text_color))
+        object.__setattr__(self, "background_color", parse_color(self.background_color))
+        if self.border_color is not None:
+            object.__setattr__(self, "border_color", parse_color(self.border_color))
+
+
+@dataclass(frozen=True, slots=True)
+class ChatWallpaper:
+    path: str
+    dim: float = 0.0
+    blur: float = 0.0
+    overlay_color: int | None = None
+    scale: WallpaperScale = WallpaperScale.CROP
+
+    def __post_init__(self) -> None:
+        clean = os.path.abspath(os.path.expanduser(self.path.strip()))
+        if not self.path.strip():
+            raise ValueError("wallpaper path cannot be empty")
+        if not math.isfinite(self.dim) or not 0 <= self.dim <= 1:
+            raise ValueError("wallpaper dim must be between 0 and 1")
+        if not math.isfinite(self.blur) or not 0 <= self.blur <= 100:
+            raise ValueError("wallpaper blur must be between 0 and 100")
+        object.__setattr__(self, "path", clean)
+        object.__setattr__(self, "dim", float(self.dim))
+        object.__setattr__(self, "blur", float(self.blur))
+        object.__setattr__(self, "scale", WallpaperScale(self.scale))
+        if self.overlay_color is not None:
+            object.__setattr__(self, "overlay_color", parse_color(self.overlay_color))
+
+
+@dataclass(frozen=True, slots=True)
+class ChatHeader:
+    title: str | None = None
+    subtitle: str | None = None
+    title_color: int | None = None
+    subtitle_color: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("title", "subtitle"):
+            value = getattr(self, name)
+            if value is not None:
+                clean = " ".join(value.split())
+                if not clean or len(clean) > 160:
+                    raise ValueError(f"header {name} must contain 1-160 characters")
+                object.__setattr__(self, name, clean)
+        for name in ("title_color", "subtitle_color"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, parse_color(value))
+
+
+@dataclass(frozen=True, slots=True)
+class ChatProfile:
+    wallpaper: ChatWallpaper | None = None
+    badges: Mapping[int, ChatBadge] = field(default_factory=dict)
+    aliases: Mapping[int, str] = field(default_factory=dict)
+    self_name_color: int | None = None
+    header: ChatHeader | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PersonProfile:
+    badge: ChatBadge | None = None
+    name_color: int | None = None
+    note: str | None = None
+    local_status: str | None = None
+    header_color: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChatContext:
+    key: ChatKey
+    fragment: Any = None
+    user: Any = None
+    group: Any = None
+    user_id: int | None = None
+    message: Any = None
+    raw: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def account(self) -> int:
+        return self.key.account
+
+    @property
+    def dialog_id(self) -> int:
+        return self.key.dialog_id
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileContext:
+    key: ProfileKey
+    fragment: Any = None
+    user: Any = None
+    user_full: Any = None
+    raw: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def account(self) -> int:
+        return self.key.account
+
+    @property
+    def user_id(self) -> int:
+        return self.key.user_id
+
+
+@dataclass(slots=True)
+class ChatAction(Event, Mapping[str, Any]):
+    context: ChatContext | None = None
+    handle: ChatHandle | None = None
+
+    def __getitem__(self, key: str) -> Any:
+        if self.context is None:
+            raise KeyError(key)
+        return self.context.raw[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.context.raw if self.context is not None else {})
+
+    def __len__(self) -> int:
+        return len(self.context.raw) if self.context is not None else 0
+
+    @property
+    def dialog_id(self) -> int:
+        if self.context is None:
+            raise StateError("chat action has no context")
+        return self.context.dialog_id
+
+    @property
+    def user(self) -> Any:
+        return None if self.context is None else self.context.user
+
+    @property
+    def group(self) -> Any:
+        return None if self.context is None else self.context.group
+
+    @property
+    def fragment(self) -> Any:
+        return None if self.context is None else self.context.fragment
+
+
+@dataclass(slots=True)
+class ProfileAction(Event, Mapping[str, Any]):
+    context: ProfileContext | None = None
+    handle: ProfileHandle | None = None
+
+    def __getitem__(self, key: str) -> Any:
+        if self.context is None:
+            raise KeyError(key)
+        return self.context.raw[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.context.raw if self.context is not None else {})
+
+    def __len__(self) -> int:
+        return len(self.context.raw) if self.context is not None else 0
+
+    @property
+    def user_id(self) -> int:
+        if self.context is None:
+            raise StateError("profile action has no context")
+        return self.context.user_id
+
+
+@dataclass(slots=True)
+class ChatOpen(Event):
+    context: ChatContext | None = None
+    handle: ChatHandle | None = None
+
+
+@dataclass(slots=True)
+class ChatCellEvent(Event):
+    context: ChatContext | None = None
+    handle: ChatHandle | None = None
+    cell: Any = None
+    author_id: int | None = None
+    outgoing: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FakeEvent:
+    id: int
+    key: ChatKey
+    kind: FakeMessageKind
+    created_at: float
+    expires_at: float | None
+    payload: Mapping[str, Any]
+
+
+@dataclass(slots=True)
+class ChatFakeEvent(Event):
+    fake: FakeEvent | None = None
+    action: str = "created"
+    handle: ChatHandle | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChatFeatureStatus:
+    feature: ChatFeature
+    available: bool
+    enabled: bool
+    calls: int = 0
+    errors: int = 0
+    last_error: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChatHandlerInfo:
+    kind: ChatEventKind
+    text: str | None = None
+    item_id: str | None = None
+    place: MenuPlace | None = None
+    priority: int = 0
+    max_errors: int = 3
+
+    def __post_init__(self) -> None:
+        if self.max_errors < 1:
+            raise ValueError("max_errors must be at least 1")
+
+
+@dataclass(slots=True)
+class _ChatHandlerState:
+    name: str
+    info: ChatHandlerInfo
+    function: Callable[[Any], Any]
+    errors: int = 0
+    calls: int = 0
+    disabled: bool = False
+    last_error: str | None = None
+
+
+@dataclass(slots=True)
+class _FeatureState:
+    feature: ChatFeature
+    available: bool = False
+    enabled: bool = True
+    calls: int = 0
+    errors: int = 0
+    last_error: str | None = None
+    reason: str | None = None
+
+
+@dataclass(slots=True)
+class _LiveFake:
+    event: FakeEvent
+    java_object: Any = None
+    activity: Any = None
+    rollback: list[Callable[[], Any]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _ActivityState:
+    activity: Any
+    context: ChatContext
+    original_background: Any = None
+    original_image: Any = None
+    original_scale: Any = None
+    original_render_effect: Any = None
+    wallpaper_applied: bool = False
+    original_title: Any = None
+    original_subtitle: Any = None
+    original_title_color: Any = None
+    original_subtitle_color: Any = None
+
+
+@dataclass(slots=True)
+class _ProfileViewState:
+    activity: Any
+    context: ProfileContext
+    restores: list[Callable[[], Any]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _CellVisual:
+    key: ChatKey
+    author_id: int
+    badge: ChatBadge | None
+    display_badge: str | None = None
+    badge_width: float = 0.0
+    outgoing: bool = False
+    old_name_color: int | None = None
+
+
+def _add_chat_info(function: F, info: ChatHandlerInfo) -> F:
+    current = tuple(getattr(function, CHAT_ATTR, ()))
+    setattr(function, CHAT_ATTR, (*current, info))
+    return function
+
+
+def get_chat_info(function: Callable[..., Any]) -> tuple[ChatHandlerInfo, ...]:
+    base = getattr(function, "__func__", function)
+    return cast(tuple[ChatHandlerInfo, ...], getattr(base, CHAT_ATTR, ()))
+
+
+class _ChatDecorators:
+    def action(
+        self,
+        text: str,
+        *,
+        item_id: str | None = None,
+        icon: str | None = None,
+        subtext: str | None = None,
+        condition: str | None = None,
+        priority: int = 0,
+        max_errors: int = 3,
+    ) -> Callable[[F], F]:
+        return self._action(
+            ChatEventKind.ACTION,
+            MenuPlace.CHAT,
+            text,
+            item_id,
+            icon,
+            subtext,
+            condition,
+            priority,
+            max_errors,
+        )
+
+    def on_open(self, function: F | None = None, *, max_errors: int = 3) -> Any:
+        return self._event(ChatEventKind.OPEN, function, max_errors)
+
+    def on_close(self, function: F | None = None, *, max_errors: int = 3) -> Any:
+        return self._event(ChatEventKind.CLOSE, function, max_errors)
+
+    def on_cell(self, function: F | None = None, *, max_errors: int = 3) -> Any:
+        return self._event(ChatEventKind.CELL, function, max_errors)
+
+    def on_fake(self, function: F | None = None, *, max_errors: int = 3) -> Any:
+        return self._event(ChatEventKind.FAKE, function, max_errors)
+
+    @staticmethod
+    def _event(kind: ChatEventKind, function: F | None, max_errors: int) -> Any:
+        info = ChatHandlerInfo(kind, max_errors=max_errors)
+
+        def decorate(fn: F) -> F:
+            return _add_chat_info(fn, info)
+
+        return decorate(function) if function is not None else decorate
+
+    @staticmethod
+    def _action(
+        kind: ChatEventKind,
+        place: MenuPlace,
+        text: str,
+        item_id: str | None,
+        icon: str | None,
+        subtext: str | None,
+        condition: str | None,
+        priority: int,
+        max_errors: int,
+    ) -> Callable[[F], F]:
+        info = ChatHandlerInfo(kind, text.strip(), item_id, place, priority, max_errors)
+
+        def decorate(function: F) -> F:
+            _add_chat_info(function, info)
+            return menu.item(
+                place,
+                text,
+                item_id=item_id,
+                icon=icon,
+                subtext=subtext,
+                condition=condition,
+                priority=priority,
+                max_errors=max_errors,
+            )(function)
+
+        return decorate
+
+
+class _ProfileDecorators:
+    def action(
+        self,
+        text: str,
+        *,
+        item_id: str | None = None,
+        icon: str | None = None,
+        subtext: str | None = None,
+        condition: str | None = None,
+        priority: int = 0,
+        max_errors: int = 3,
+    ) -> Callable[[F], F]:
+        return _ChatDecorators._action(
+            ChatEventKind.PROFILE_ACTION,
+            MenuPlace.PROFILE,
+            text,
+            item_id,
+            icon,
+            subtext,
+            condition,
+            priority,
+            max_errors,
+        )
+
+    def on_open(self, function: F | None = None, *, max_errors: int = 3) -> Any:
+        return _ChatDecorators._event(ChatEventKind.PROFILE_OPEN, function, max_errors)
+
+    def on_close(self, function: F | None = None, *, max_errors: int = 3) -> Any:
+        return _ChatDecorators._event(ChatEventKind.PROFILE_CLOSE, function, max_errors)
+
+
+chat = _ChatDecorators()
+profile = _ProfileDecorators()
+
+
+class ChatHandle:
+    """Commands bound to exactly one account and dialog."""
+
+    def __init__(self, runtime: ChatRuntime, key: ChatKey) -> None:
+        self._runtime = runtime
+        self.key = key
+
+    @property
+    def account(self) -> int:
+        return self.key.account
+
+    @property
+    def dialog_id(self) -> int:
+        return self.key.dialog_id
+
+    def get_profile(self) -> ChatProfile:
+        return self._runtime._get_chat_profile(self.key)
+
+    def set_wallpaper(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        dim: float = 0.0,
+        blur: float = 0.0,
+        overlay_color: int | str | None = None,
+        scale: WallpaperScale | str = WallpaperScale.CROP,
+    ) -> ChatWallpaper:
+        value = ChatWallpaper(
+            os.fspath(path),
+            dim,
+            blur,
+            None if overlay_color is None else parse_color(overlay_color),
+            WallpaperScale(scale),
+        )
+        self._runtime._change_chat(self.key, wallpaper=value)
+        return value
+
+    def clear_wallpaper(self) -> bool:
+        return self._runtime._clear_chat_value(self.key, "wallpaper")
+
+    def set_badge(
+        self,
+        user_id: int,
+        text: str,
+        *,
+        text_color: int | str = 0xFFFFFFFF,
+        background_color: int | str = 0xFF4CAF50,
+        border_color: int | str | None = None,
+    ) -> ChatBadge:
+        # клеймо отдельно от роли админа
+        # а то щас кто нить решит что один текст справа уже занят навсегда
+        # ну да и кирито после первого босса должен был выйти из игры канеш
+        value = ChatBadge(
+            text,
+            parse_color(text_color),
+            parse_color(background_color),
+            None if border_color is None else parse_color(border_color),
+        )
+        self._runtime._set_badge(self.key, user_id, value)
+        return value
+
+    def remove_badge(self, user_id: int) -> bool:
+        return self._runtime._remove_badge(self.key, user_id)
+
+    def set_alias(self, user_id: int, name: str) -> str:
+        value = " ".join(name.split())
+        if not value or len(value) > 128:
+            raise ValueError("alias must contain 1-128 characters")
+        self._runtime._set_alias(self.key, user_id, value)
+        return value
+
+    def remove_alias(self, user_id: int) -> bool:
+        return self._runtime._remove_alias(self.key, user_id)
+
+    def set_self_name_color(self, color: int | str) -> int:
+        value = parse_color(color)
+        self._runtime._change_chat(self.key, self_name_color=value)
+        return value
+
+    def clear_self_name_color(self) -> bool:
+        return self._runtime._clear_chat_value(self.key, "self_name_color")
+
+    def set_header(
+        self,
+        *,
+        title: str | None = None,
+        subtitle: str | None = None,
+        title_color: int | str | None = None,
+        subtitle_color: int | str | None = None,
+    ) -> ChatHeader:
+        value = ChatHeader(
+            title,
+            subtitle,
+            None if title_color is None else parse_color(title_color),
+            None if subtitle_color is None else parse_color(subtitle_color),
+        )
+        self._runtime._change_chat(self.key, header=value)
+        return value
+
+    def clear_header(self) -> bool:
+        return self._runtime._clear_chat_value(self.key, "header")
+
+    def fake_message(
+        self,
+        text: str,
+        *,
+        from_user_id: int,
+        outgoing: bool = False,
+        timestamp: int | None = None,
+        reply_to: int | None = None,
+        ttl: float | None = None,
+    ) -> FakeEvent:
+        # сюда дошли значит сообщение ток нарисуют
+        # SendMessagesHelper мы даже не знаем он нам не друг и в пати не звался
+        return self._runtime._make_fake(
+            self.key,
+            FakeMessageKind.TEXT,
+            {
+                "text": text,
+                "from_user_id": _user_id(from_user_id),
+                "outgoing": bool(outgoing),
+                "timestamp": _timestamp(timestamp),
+                "reply_to": reply_to,
+            },
+            ttl,
+        )
+
+    def fake_service(
+        self,
+        text: str,
+        *,
+        from_user_id: int | None = None,
+        timestamp: int | None = None,
+        ttl: float | None = None,
+    ) -> FakeEvent:
+        clean = " ".join(text.split())
+        if not clean:
+            raise ValueError("service text cannot be empty")
+        return self._runtime._make_fake(
+            self.key,
+            FakeMessageKind.SERVICE,
+            {
+                "text": clean,
+                "from_user_id": None if from_user_id is None else _user_id(from_user_id),
+                "timestamp": _timestamp(timestamp),
+            },
+            ttl,
+        )
+
+    def fake_call(
+        self,
+        *,
+        from_user_id: int,
+        state: FakeCallState | str = FakeCallState.MISSED,
+        video: bool = False,
+        duration: int = 0,
+        outgoing: bool = False,
+        timestamp: int | None = None,
+        ttl: float | None = None,
+    ) -> FakeEvent:
+        if duration < 0:
+            raise ValueError("call duration cannot be negative")
+        return self._runtime._make_fake(
+            self.key,
+            FakeMessageKind.CALL,
+            {
+                "from_user_id": _user_id(from_user_id),
+                "state": FakeCallState(state).value,
+                "video": bool(video),
+                "duration": int(duration),
+                "outgoing": bool(outgoing),
+                "timestamp": _timestamp(timestamp),
+            },
+            ttl,
+        )
+
+    def fake_typing(
+        self,
+        user_id: int,
+        *,
+        action: str = "typing",
+        ttl: float = 5.0,
+    ) -> FakeEvent:
+        return self._runtime._make_notice(
+            self.key,
+            ChatFeature.FAKE_TYPING,
+            {"user_id": _user_id(user_id), "action": _plain_text(action, "typing action")},
+            ttl,
+        )
+
+    def fake_presence(
+        self,
+        user_id: int,
+        *,
+        online: bool = True,
+        text: str | None = None,
+        ttl: float = 30.0,
+    ) -> FakeEvent:
+        return self._runtime._make_notice(
+            self.key,
+            ChatFeature.FAKE_PRESENCE,
+            {
+                "user_id": _user_id(user_id),
+                "online": bool(online),
+                "text": None if text is None else _plain_text(text, "presence text"),
+            },
+            ttl,
+        )
+
+    def fake_read_state(
+        self,
+        message_id: int,
+        *,
+        read: bool = True,
+        delivered: bool = True,
+        ttl: float = 30.0,
+    ) -> FakeEvent:
+        if isinstance(message_id, bool) or not isinstance(message_id, int):
+            raise TypeError("message_id must be an int")
+        return self._runtime._make_notice(
+            self.key,
+            ChatFeature.FAKE_READ_STATE,
+            {"message_id": message_id, "read": bool(read), "delivered": bool(delivered)},
+            ttl,
+        )
+
+    def remove_fake(self, fake_id: int) -> bool:
+        return self._runtime.remove_fake(fake_id)
+
+    def clear_fakes(self) -> int:
+        return self._runtime.clear_fakes(self.key)
+
+    def refresh(self) -> None:
+        self._runtime.refresh(self.key)
+
+    def require(self, *features: ChatFeature | str) -> None:
+        self._runtime.require(*(ChatFeature(item) for item in features))
+
+
+class ProfileHandle:
+    """Persistent local decorations for one Telegram user profile."""
+
+    def __init__(self, runtime: ChatRuntime, key: ProfileKey) -> None:
+        self._runtime = runtime
+        self.key = key
+
+    def get_profile(self) -> PersonProfile:
+        return self._runtime._get_person_profile(self.key)
+
+    def set_badge(self, text: str, **colors: Any) -> ChatBadge:
+        badge = ChatBadge(
+            text,
+            parse_color(colors.pop("text_color", 0xFFFFFFFF)),
+            parse_color(colors.pop("background_color", 0xFF4CAF50)),
+            None
+            if colors.get("border_color") is None
+            else parse_color(colors.pop("border_color")),
+        )
+        if colors:
+            raise TypeError(f"unknown badge option(s): {', '.join(sorted(colors))}")
+        self._runtime._change_person(self.key, badge=badge)
+        return badge
+
+    def clear_badge(self) -> bool:
+        return self._runtime._clear_person_value(self.key, "badge")
+
+    def set_name_color(self, color: int | str) -> int:
+        value = parse_color(color)
+        self._runtime._change_person(self.key, name_color=value)
+        return value
+
+    def clear_name_color(self) -> bool:
+        return self._runtime._clear_person_value(self.key, "name_color")
+
+    def set_note(self, text: str) -> str:
+        value = _plain_text(text, "profile note", limit=1000)
+        self._runtime._change_person(self.key, note=value)
+        return value
+
+    def clear_note(self) -> bool:
+        return self._runtime._clear_person_value(self.key, "note")
+
+    def set_local_status(self, text: str) -> str:
+        value = _plain_text(text, "profile status", limit=160)
+        self._runtime._change_person(self.key, local_status=value)
+        return value
+
+    def clear_local_status(self) -> bool:
+        return self._runtime._clear_person_value(self.key, "local_status")
+
+    def set_header_color(self, color: int | str) -> int:
+        value = parse_color(color)
+        self._runtime._change_person(self.key, header_color=value)
+        return value
+
+    def clear_header_color(self) -> bool:
+        return self._runtime._clear_person_value(self.key, "header_color")
+
+    def refresh(self) -> None:
+        self._runtime.refresh_profile(self.key)
+
+
+class ProfileRuntime:
+    def __init__(self, runtime: ChatRuntime) -> None:
+        self._runtime = runtime
+
+    def at(self, account: int, user_id: int) -> ProfileHandle:
+        return ProfileHandle(self._runtime, ProfileKey(account, user_id))
+
+    def capabilities(self) -> tuple[ChatFeatureStatus, ...]:
+        return tuple(
+            item
+            for item in self._runtime.capabilities()
+            if item.feature is ChatFeature.PROFILE
+        )
+
+
+class ChatRuntime:
+    """Owns chat state, commands, events and their Android bridge."""
+
+    def __init__(self, plugin: Any) -> None:
+        self.plugin = plugin
+        self.profile = ProfileRuntime(self)
+        self._store: StateStore | None = None
+        self._lock = RLock()
+        self._handlers = self._find_handlers()
+        self._features = {feature: _FeatureState(feature) for feature in ChatFeature}
+        self._activities: dict[int, _ActivityState] = {}
+        self._profile_views: dict[int, _ProfileViewState] = {}
+        self._cells: dict[int, _CellVisual] = {}
+        self._fakes: dict[int, _LiveFake] = {}
+        self._fake_id = _FAKE_ID_START
+        self._loaded = False
+
+    def at(self, account: int, dialog_id: int) -> ChatHandle:
+        return ChatHandle(self, ChatKey(account, dialog_id))
+
+    def capabilities(self) -> tuple[ChatFeatureStatus, ...]:
+        return tuple(
+            ChatFeatureStatus(
+                state.feature,
+                state.available,
+                state.enabled,
+                state.calls,
+                state.errors,
+                state.last_error,
+                state.reason,
+            )
+            for state in self._features.values()
+        )
+
+    def require(self, *features: ChatFeature) -> None:
+        missing = [
+            feature.value
+            for feature in features
+            if not self._features[feature].available or not self._features[feature].enabled
+        ]
+        if missing:
+            raise RegisterError(
+                f"required chat feature(s) unavailable: {', '.join(missing)}",
+                details={"features": missing},
+            )
+
+    def load(self) -> None:
+        self._read_root()
+        self._loaded = True
+        if ANDROID_HOST:
+            self._register_android_hooks()
+        else:
+            for state in self._features.values():
+                state.reason = (
+                    "Android host is not running; configuration and fake models still work"
+                )
+
+    def unload(self) -> None:
+        # Фрирен сто лет может ждать второй сезон а Java view столько не проживет
+        # сначала возвращаю чужой интерфейс потом уже красиво ухожу в титры
+        self.clear_fakes()
+        for state in tuple(self._activities.values()):
+            self._restore_activity(state)
+        for state in tuple(self._profile_views.values()):
+            self._restore_profile_view(state)
+        self._activities.clear()
+        self._profile_views.clear()
+        self._cells.clear()
+        self._loaded = False
+
+    def make_action(self, name: str, values: Mapping[str, Any], *, profile: bool) -> Any:
+        if profile:
+            context = self._profile_context(values)
+            return ProfileAction(
+                plugin=self.plugin,
+                name=name,
+                account=context.account,
+                context=context,
+                handle=self.profile.at(context.account, context.user_id),
+            )
+        context = self._chat_context(values)
+        return ChatAction(
+            plugin=self.plugin,
+            name=name,
+            account=context.account,
+            context=context,
+            handle=self.at(context.account, context.dialog_id),
+        )
+
+    def action_info(
+        self,
+        function: Callable[..., Any],
+        menu_info: MenuInfo,
+    ) -> ChatHandlerInfo | None:
+        for info in get_chat_info(function):
+            if (
+                info.kind in {ChatEventKind.ACTION, ChatEventKind.PROFILE_ACTION}
+                and info.place is menu_info.place
+                and info.text == menu_info.text
+                and info.item_id == menu_info.item_id
+            ):
+                return info
+        return None
+
+    def remove_fake(self, fake_id: int) -> bool:
+        with self._lock:
+            live = self._fakes.pop(fake_id, None)
+        if live is None:
+            return False
+        self.plugin.tasks.stop(f"chat.fake.{abs(fake_id)}")
+        self.plugin.ui.run(lambda: self._rollback_fake(live))
+        self._emit_fake(live.event, "removed")
+        return True
+
+    def clear_fakes(self, key: ChatKey | None = None) -> int:
+        with self._lock:
+            ids = tuple(
+                fake_id
+                for fake_id, live in self._fakes.items()
+                if key is None or live.event.key == key
+            )
+        return sum(self.remove_fake(fake_id) for fake_id in ids)
+
+    def refresh(self, key: ChatKey) -> None:
+        self.plugin.ui.run(lambda: self._refresh_chat_now(key))
+
+    def refresh_profile(self, key: ProfileKey) -> None:
+        self.plugin.ui.run(lambda: self._refresh_profile_now(key))
+
+    def _state(self) -> StateStore:
+        if self._store is None:
+            self._store = self.plugin.state(
+                "nover_chat",
+                defaults={"version": CHAT_STATE_VERSION, "chats": {}, "people": {}},
+            )
+        return self._store
+
+    def _read_root(self) -> dict[str, JsonValue]:
+        store = self._state()
+        root = store.snapshot()
+        if root.get("version") != CHAT_STATE_VERSION:
+            # сатору вернулся назад и сразу понял кто убийца
+            # я назад не вернусь поэтому неизвестную версию руками не угадываю
+            self.plugin.log("NoverLib chat state version is unknown, using empty profiles")
+            return {"version": CHAT_STATE_VERSION, "chats": {}, "people": {}}
+        if not isinstance(root.get("chats"), dict) or not isinstance(root.get("people"), dict):
+            self.plugin.log("NoverLib chat state root is broken, using empty profiles")
+            return {"version": CHAT_STATE_VERSION, "chats": {}, "people": {}}
+        return root
+
+    def _write_section(self, section: str, key: str, value: JsonValue | None) -> None:
+        root = self._read_root()
+        values = cast(dict[str, JsonValue], root[section])
+        if value is None:
+            values.pop(key, None)
+        else:
+            values[key] = value
+        self._state().replace(root)
+
+    def _get_chat_profile(self, key: ChatKey) -> ChatProfile:
+        raw = cast(dict[str, JsonValue], self._read_root()["chats"]).get(key.state_key)
+        if not isinstance(raw, dict):
+            return ChatProfile()
+        try:
+            return _chat_profile_from_json(raw)
+        except (TypeError, ValueError, KeyError) as error:
+            # один профиль уехал в город где json нет
+            # остальные за ним не поедут учителя сами ищите
+            self.plugin.log(f"NoverLib ignored broken chat profile {key.state_key}: {error}")
+            return ChatProfile()
+
+    def _save_chat_profile(self, key: ChatKey, value: ChatProfile) -> None:
+        raw = _chat_profile_to_json(value)
+        self._write_section("chats", key.state_key, raw if _profile_has_values(value) else None)
+        self.refresh(key)
+
+    def _change_chat(self, key: ChatKey, **changes: Any) -> None:
+        self._save_chat_profile(key, replace(self._get_chat_profile(key), **changes))
+
+    def _clear_chat_value(self, key: ChatKey, name: str) -> bool:
+        current = self._get_chat_profile(key)
+        if getattr(current, name) is None:
+            return False
+        self._save_chat_profile(key, replace(current, **{name: None}))
+        return True
+
+    def _set_badge(self, key: ChatKey, user_id: int, value: ChatBadge) -> None:
+        user_id = _user_id(user_id)
+        current = self._get_chat_profile(key)
+        badges = dict(current.badges)
+        badges[user_id] = value
+        self._save_chat_profile(key, replace(current, badges=badges))
+
+    def _remove_badge(self, key: ChatKey, user_id: int) -> bool:
+        current = self._get_chat_profile(key)
+        badges = dict(current.badges)
+        if badges.pop(_user_id(user_id), None) is None:
+            return False
+        self._save_chat_profile(key, replace(current, badges=badges))
+        return True
+
+    def _set_alias(self, key: ChatKey, user_id: int, value: str) -> None:
+        current = self._get_chat_profile(key)
+        aliases = dict(current.aliases)
+        aliases[_user_id(user_id)] = value
+        self._save_chat_profile(key, replace(current, aliases=aliases))
+
+    def _remove_alias(self, key: ChatKey, user_id: int) -> bool:
+        current = self._get_chat_profile(key)
+        aliases = dict(current.aliases)
+        if aliases.pop(_user_id(user_id), None) is None:
+            return False
+        self._save_chat_profile(key, replace(current, aliases=aliases))
+        return True
+
+    def _get_person_profile(self, key: ProfileKey) -> PersonProfile:
+        raw = cast(dict[str, JsonValue], self._read_root()["people"]).get(key.state_key)
+        if not isinstance(raw, dict):
+            return PersonProfile()
+        try:
+            return _person_profile_from_json(raw)
+        except (TypeError, ValueError, KeyError) as error:
+            self.plugin.log(f"NoverLib ignored broken person profile {key.state_key}: {error}")
+            return PersonProfile()
+
+    def _change_person(self, key: ProfileKey, **changes: Any) -> None:
+        value = replace(self._get_person_profile(key), **changes)
+        raw = _person_profile_to_json(value)
+        self._write_section("people", key.state_key, raw if _person_has_values(value) else None)
+        self.refresh_profile(key)
+
+    def _clear_person_value(self, key: ProfileKey, name: str) -> bool:
+        current = self._get_person_profile(key)
+        if getattr(current, name) is None:
+            return False
+        self._change_person(key, **{name: None})
+        return True
+
+    def _make_notice(
+        self,
+        key: ChatKey,
+        feature: ChatFeature,
+        payload: Mapping[str, Any],
+        ttl: float,
+    ) -> FakeEvent:
+        values = dict(payload)
+        values["feature"] = feature.value
+        return self._make_fake(key, FakeMessageKind.NOTICE, values, ttl)
+
+    def _make_fake(
+        self,
+        key: ChatKey,
+        kind: FakeMessageKind,
+        payload: Mapping[str, Any],
+        ttl: float | None,
+    ) -> FakeEvent:
+        if ttl is not None and (not math.isfinite(ttl) or ttl <= 0):
+            raise ValueError("fake ttl must be a finite positive number")
+        if kind is FakeMessageKind.TEXT:
+            clean = str(payload.get("text", "")).strip()
+            if not clean:
+                raise ValueError("fake message text cannot be empty")
+            if len(clean) > 4096:
+                raise ValueError("fake message text cannot be longer than 4096 characters")
+            payload = {**payload, "text": clean}
+        created = time.time()
+        # эх кирито бы ща пригодился этот лок
+        # я помню как они там в ранобэ 16.5 ебались а вот гонку за fake id не закрыли
+        with self._lock:
+            fake_id = self._fake_id
+            self._fake_id += 1
+            if self._fake_id >= -1_900_000_000:
+                self._fake_id = _FAKE_ID_START
+            event = FakeEvent(
+                fake_id,
+                key,
+                kind,
+                created,
+                None if ttl is None else created + ttl,
+                dict(payload),
+            )
+            live = _LiveFake(event)
+            self._fakes[fake_id] = live
+        try:
+            self.plugin.ui.run(lambda: self._show_fake(live))
+        except Exception:
+            # фарфоровая кукла костюм не дошила и не вышла в нем на сцену
+            # вот и этот огрызок в словаре лежать не будет
+            with self._lock:
+                self._fakes.pop(fake_id, None)
+            self._rollback_fake(live)
+            raise
+        if ttl is not None:
+            self.plugin.tasks.after(
+                f"chat.fake.{abs(fake_id)}",
+                ttl,
+                lambda: self.remove_fake(fake_id),
+            )
+        self._emit_fake(event, "created")
+        return event
+
+    def _emit_fake(self, fake: FakeEvent, action: str) -> None:
+        self._emit(
+            ChatEventKind.FAKE,
+            ChatFakeEvent(
+                self.plugin,
+                ChatEventKind.FAKE.value,
+                fake.key.account,
+                fake,
+                action,
+                self.at(fake.key.account, fake.key.dialog_id),
+            ),
+        )
+
+    def _find_handlers(self) -> list[_ChatHandlerState]:
+        states: list[_ChatHandlerState] = []
+        seen: set[str] = set()
+        for cls in type(self.plugin).__mro__:
+            if cls is object:
+                continue
+            for name, member in cls.__dict__.items():
+                if name in seen or not callable(member):
+                    continue
+                seen.add(name)
+                for info in get_chat_info(member):
+                    if info.kind not in {ChatEventKind.ACTION, ChatEventKind.PROFILE_ACTION}:
+                        states.append(_ChatHandlerState(name, info, getattr(self.plugin, name)))
+        return sorted(states, key=lambda state: state.info.priority, reverse=True)
+
+    def _emit(self, kind: ChatEventKind, event: Any) -> None:
+        for state in self._handlers:
+            if state.info.kind is not kind or state.disabled:
+                continue
+            state.calls += 1
+            try:
+                state.function(event)
+            except Exception as error:
+                state.errors += 1
+                state.last_error = f"{type(error).__name__}: {error}"
+                if state.errors >= state.info.max_errors:
+                    # ахуеть опять три серии подряд один обработчик падает
+                    # это уже не поворот как с учителем это диагноз иди нахуй из сезона
+                    state.disabled = True
+                    self.plugin.log(
+                        f"NoverLib disabled chat handler {state.name} after "
+                        f"{state.errors} consecutive errors: {state.last_error}"
+                    )
+                continue
+            state.errors = 0
+            state.last_error = None
+
+    def _chat_context(self, values: Mapping[str, Any]) -> ChatContext:
+        account = _as_int(values.get("account", 0), "account")
+        user = values.get("user")
+        group = values.get("chat")
+        user_id = _optional_id(values.get("userId"), user)
+        dialog = values.get("dialog_id")
+        if dialog is None:
+            # хост дал три имени одной цифре
+            # алья бы хоть по русски проболталась че имелось в виду
+            chat_id = _optional_id(values.get("chatId"), group)
+            dialog = -chat_id if chat_id is not None else user_id
+        if dialog is None:
+            raise StateError("chat context has no dialog_id, userId or chatId")
+        key = ChatKey(account, _as_int(dialog, "dialog_id"))
+        return ChatContext(
+            key,
+            values.get("fragment"),
+            user,
+            group,
+            user_id,
+            values.get("message"),
+            dict(values),
+        )
+
+    def _profile_context(self, values: Mapping[str, Any]) -> ProfileContext:
+        account = _as_int(values.get("account", 0), "account")
+        user = values.get("user")
+        user_id = _optional_id(values.get("userId"), user)
+        if user_id is None:
+            raise StateError("profile context has no userId or user.id")
+        return ProfileContext(
+            ProfileKey(account, user_id),
+            values.get("fragment"),
+            user,
+            values.get("userFull"),
+            dict(values),
+        )
+
+    # дальше андроид
+    # чист ты когда видиш эту длину у ся в команте потом делаешь сальто бем бем бем
+    # но хотя бы искать весь пиздец надо в одном файле
+    def _register_android_hooks(self) -> None:
+        raise NotImplementedError
+
+    def _restore_activity(self, state: _ActivityState) -> None:
+        del state
+
+    def _restore_profile_view(self, state: _ProfileViewState) -> None:
+        for restore in reversed(state.restores):
+            try:
+                restore()
+            except Exception as error:
+                self.plugin.log(f"NoverLib profile restore failed: {error}")
+
+    def _rollback_fake(self, live: _LiveFake) -> None:
+        for rollback in reversed(live.rollback):
+            try:
+                rollback()
+            except Exception as error:
+                self.plugin.log(f"NoverLib fake rollback failed: {error}")
+        live.rollback.clear()
+        if live.activity is not None:
+            self._notify_adapter(live.activity)
+
+    def _show_fake(self, live: _LiveFake) -> None:
+        del live
+
+    def _refresh_chat_now(self, key: ChatKey) -> None:
+        for state in self._activities.values():
+            if state.context.key == key:
+                self._apply_wallpaper(state)
+                self._apply_header(state)
+                self._notify_adapter(state.activity)
+
+    def _refresh_profile_now(self, key: ProfileKey) -> None:
+        for state in self._profile_views.values():
+            if state.context.key == key:
+                self._apply_profile_view(state)
+
+    def _apply_wallpaper(self, state: _ActivityState) -> None:
+        del state
+
+    def _apply_header(self, state: _ActivityState) -> None:
+        del state
+
+    def _apply_profile_view(self, state: _ProfileViewState) -> None:
+        del state
+
+    def _notify_adapter(self, activity: Any) -> None:
+        del activity
+
+
+def _chat_profile_to_json(value: ChatProfile) -> dict[str, JsonValue]:
+    result: dict[str, JsonValue] = {
+        "badges": {str(key): _badge_to_json(item) for key, item in value.badges.items()},
+        "aliases": {str(key): item for key, item in value.aliases.items()},
+    }
+    if value.wallpaper is not None:
+        result["wallpaper"] = {
+            "path": value.wallpaper.path,
+            "dim": value.wallpaper.dim,
+            "blur": value.wallpaper.blur,
+            "overlay_color": value.wallpaper.overlay_color,
+            "scale": value.wallpaper.scale.value,
+        }
+    if value.self_name_color is not None:
+        result["self_name_color"] = value.self_name_color
+    if value.header is not None:
+        result["header"] = {
+            "title": value.header.title,
+            "subtitle": value.header.subtitle,
+            "title_color": value.header.title_color,
+            "subtitle_color": value.header.subtitle_color,
+        }
+    return result
+
+
+def _chat_profile_from_json(raw: Mapping[str, JsonValue]) -> ChatProfile:
+    wallpaper_raw = raw.get("wallpaper")
+    wallpaper = None
+    if isinstance(wallpaper_raw, dict):
+        wallpaper = ChatWallpaper(
+            _need_str(wallpaper_raw, "path"),
+            float(wallpaper_raw.get("dim", 0.0)),
+            float(wallpaper_raw.get("blur", 0.0)),
+            _optional_color(wallpaper_raw.get("overlay_color")),
+            WallpaperScale(str(wallpaper_raw.get("scale", WallpaperScale.CROP.value))),
+        )
+    badges_raw = raw.get("badges", {})
+    aliases_raw = raw.get("aliases", {})
+    if not isinstance(badges_raw, dict) or not isinstance(aliases_raw, dict):
+        raise TypeError("badges and aliases must be objects")
+    badges = {
+        int(key): _badge_from_json(cast(Mapping[str, JsonValue], item))
+        for key, item in badges_raw.items()
+        if isinstance(item, dict)
+    }
+    aliases = {int(key): str(item) for key, item in aliases_raw.items() if isinstance(item, str)}
+    header_raw = raw.get("header")
+    header = None
+    if isinstance(header_raw, dict):
+        header = ChatHeader(
+            _optional_str(header_raw.get("title")),
+            _optional_str(header_raw.get("subtitle")),
+            _optional_color(header_raw.get("title_color")),
+            _optional_color(header_raw.get("subtitle_color")),
+        )
+    return ChatProfile(
+        wallpaper,
+        badges,
+        aliases,
+        _optional_color(raw.get("self_name_color")),
+        header,
+    )
+
+
+def _badge_to_json(value: ChatBadge) -> dict[str, JsonValue]:
+    return {
+        "text": value.text,
+        "text_color": value.text_color,
+        "background_color": value.background_color,
+        "border_color": value.border_color,
+    }
+
+
+def _badge_from_json(raw: Mapping[str, JsonValue]) -> ChatBadge:
+    return ChatBadge(
+        _need_str(raw, "text"),
+        _need_int(raw, "text_color"),
+        _need_int(raw, "background_color"),
+        _optional_color(raw.get("border_color")),
+    )
+
+
+def _person_profile_to_json(value: PersonProfile) -> dict[str, JsonValue]:
+    result: dict[str, JsonValue] = {}
+    if value.badge is not None:
+        result["badge"] = _badge_to_json(value.badge)
+    for name in ("name_color", "note", "local_status", "header_color"):
+        item = getattr(value, name)
+        if item is not None:
+            result[name] = item
+    return result
+
+
+def _person_profile_from_json(raw: Mapping[str, JsonValue]) -> PersonProfile:
+    badge_raw = raw.get("badge")
+    return PersonProfile(
+        _badge_from_json(badge_raw) if isinstance(badge_raw, dict) else None,
+        _optional_color(raw.get("name_color")),
+        _optional_str(raw.get("note")),
+        _optional_str(raw.get("local_status")),
+        _optional_color(raw.get("header_color")),
+    )
+
+
+def _profile_has_values(value: ChatProfile) -> bool:
+    return bool(
+        value.wallpaper
+        or value.badges
+        or value.aliases
+        or value.self_name_color is not None
+        or value.header
+    )
+
+
+def _person_has_values(value: PersonProfile) -> bool:
+    return any(getattr(value, name) is not None for name in value.__dataclass_fields__)
+
+
+def _user_id(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("user_id must be an int")
+    if value <= 0:
+        raise ValueError("user_id must be positive")
+    return value
+
+
+def _timestamp(value: int | None) -> int:
+    if value is None:
+        return int(time.time())
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("timestamp must be an int")
+    if value < 0:
+        raise ValueError("timestamp cannot be negative")
+    return value
+
+
+def _plain_text(value: str, label: str, *, limit: int = 160) -> str:
+    clean = " ".join(value.split())
+    if not clean or len(clean) > limit:
+        raise ValueError(f"{label} must contain 1-{limit} characters")
+    return clean
+
+
+def _as_int(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise StateError(f"{label} is not an integer")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as error:
+        raise StateError(f"{label} is not an integer") from error
+
+
+def _optional_id(direct: Any, owner: Any) -> int | None:
+    value = direct
+    if value is None and owner is not None:
+        value = getattr(owner, "id", None)
+    return None if value is None else _as_int(value, "id")
+
+
+def _need_str(raw: Mapping[str, JsonValue], name: str) -> str:
+    value = raw.get(name)
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    return value
+
+
+def _need_int(raw: Mapping[str, JsonValue], name: str) -> int:
+    value = raw.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer")
+    return value
+
+
+def _optional_color(value: JsonValue) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise TypeError("color must be an integer or string")
+    return parse_color(value)
+
+
+def _optional_str(value: JsonValue) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError("value must be a string")
+    return value
