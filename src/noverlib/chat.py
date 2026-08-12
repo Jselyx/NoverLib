@@ -870,13 +870,12 @@ class ProfileHandle:
         return self._runtime._get_person_profile(self.key)
 
     def set_badge(self, text: str, **colors: Any) -> ChatBadge:
+        border_color = colors.pop("border_color", None)
         badge = ChatBadge(
             text,
             parse_color(colors.pop("text_color", 0xFFFFFFFF)),
             parse_color(colors.pop("background_color", 0xFF4CAF50)),
-            None
-            if colors.get("border_color") is None
-            else parse_color(colors.pop("border_color")),
+            None if border_color is None else parse_color(border_color),
         )
         if colors:
             raise TypeError(f"unknown badge option(s): {', '.join(sorted(colors))}")

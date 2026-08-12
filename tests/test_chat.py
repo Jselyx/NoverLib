@@ -145,6 +145,14 @@ def test_profile_tools_round_trip_and_clear_independently() -> None:
     assert clone.profile.at(2, 777).clear_note() is False
 
 
+def test_profile_badge_accepts_an_explicit_empty_border() -> None:
+    plugin, _ = make_plugin()
+
+    badge = plugin.profile.at(0, 7).set_badge("без рамки", border_color=None)
+
+    assert badge.border_color is None
+
+
 def test_one_broken_chat_record_does_not_poison_the_next_one() -> None:
     content = json.dumps(
         {
