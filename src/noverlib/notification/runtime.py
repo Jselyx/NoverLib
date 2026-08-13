@@ -27,6 +27,7 @@ class NotificationHandlerState:
     calls: int = 0
     errors: int = 0
     skipped: int = 0
+    invalid_args: int = 0
     disabled: bool = False
     last_error: str | None = None
 
@@ -41,6 +42,7 @@ class NotificationHandlerStatus:
     calls: int
     errors: int
     skipped: int
+    invalid_args: int
     disabled: bool
     last_error: str | None
 
@@ -123,6 +125,7 @@ class NotificationRuntime:
                 calls=state.calls,
                 errors=state.errors,
                 skipped=state.skipped,
+                invalid_args=state.invalid_args,
                 disabled=state.disabled,
                 last_error=state.last_error,
             )
@@ -166,6 +169,14 @@ class NotificationRuntime:
             if not self._loaded or state.disabled:
                 state.skipped += 1
                 return
+            if not self._args_match(state, len(args)):
+                state.skipped += 1
+                state.invalid_args += 1
+                self._log(
+                    f"NoverLib notification handler {state.name} skipped event "
+                    f"{raw_id}: expected {self._args_label(state.info)}, got {len(args)}"
+                )
+                return
             event = NotificationEvent(
                 plugin=self.plugin,
                 name=state.info.event if isinstance(state.info.event, str) else None,
@@ -183,6 +194,24 @@ class NotificationRuntime:
             state.last_error = None
 
         return callback
+
+    @staticmethod
+    def _args_match(state: NotificationHandlerState, count: int) -> bool:
+        minimum = state.info.min_args
+        maximum = state.info.max_args
+        if minimum is not None and count < minimum:
+            return False
+        return maximum is None or count <= maximum
+
+    @staticmethod
+    def _args_label(info: NotificationInfo) -> str:
+        minimum = info.min_args
+        maximum = info.max_args
+        if minimum is None and maximum is None:
+            return "any argument count"
+        if minimum == maximum:
+            return f"exactly {minimum} argument(s)"
+        return f"{minimum}..{maximum} argument(s)"
 
     def _failed(self, state: NotificationHandlerState, error: Exception) -> None:
         state.errors += 1

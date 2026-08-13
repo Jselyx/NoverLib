@@ -179,3 +179,50 @@ def test_overridden_method_does_not_resurrect_parent_subscription() -> None:
     runtime = NotificationRuntime(QuietPlugin(), backend=FakeBackend())
 
     assert [status.name for status in runtime.status()] == ["custom"]
+
+
+def test_exact_argument_count_skips_callback_without_counting_handler_error() -> None:
+    class CheckedPlugin(Plugin):
+        @notification.on("new_messages", args=2)
+        def messages(self, event: NotificationEvent) -> None:
+            self.events.append(event)
+
+    plugin = CheckedPlugin()
+    backend = FakeBackend()
+    runtime = NotificationRuntime(plugin, backend=backend)
+    runtime.load()
+
+    backend.callbacks[0](100, 0, ("too short",))
+    backend.callbacks[0](100, 0, ("dialog", ["message"]))
+
+    status = runtime.status()[0]
+    assert len(plugin.events) == 1
+    assert status.calls == 1
+    assert status.errors == 0
+    assert status.skipped == 1
+    assert status.invalid_args == 1
+    assert "expected exactly 2" in plugin.logs[0]
+
+
+@pytest.mark.parametrize(
+    ("args", "delivered"),
+    [
+        ((), False),
+        ((1,), True),
+        ((1, 2, 3), True),
+        ((1, 2, 3, 4), False),
+    ],
+)
+def test_argument_range_is_inclusive(args: tuple[Any, ...], delivered: bool) -> None:
+    class CheckedPlugin(Plugin):
+        @notification.on("new_messages", args=(1, 3))
+        def messages(self, event: NotificationEvent) -> None:
+            self.events.append(event)
+
+    plugin = CheckedPlugin()
+    backend = FakeBackend()
+    runtime = NotificationRuntime(plugin, backend=backend)
+    runtime.load()
+    backend.callbacks[0](100, 0, args)
+
+    assert bool(plugin.events) is delivered
