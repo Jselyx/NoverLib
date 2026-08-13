@@ -226,3 +226,72 @@ def test_argument_range_is_inclusive(args: tuple[Any, ...], delivered: bool) -> 
     backend.callbacks[0](100, 0, args)
 
     assert bool(plugin.events) is delivered
+
+
+def test_throttle_uses_start_of_last_delivered_call_and_counts_skips() -> None:
+    class ThrottledPlugin(Plugin):
+        @notification.on("new_messages", throttle=0.5)
+        def messages(self, event: NotificationEvent) -> None:
+            self.events.append(event)
+
+    now = 10.0
+    plugin = ThrottledPlugin()
+    backend = FakeBackend()
+    runtime = NotificationRuntime(plugin, backend=backend, clock=lambda: now)
+    runtime.load()
+
+    backend.callbacks[0](100, 0, ("first",))
+    now = 10.49
+    backend.callbacks[0](100, 0, ("too soon",))
+    now = 10.5
+    backend.callbacks[0](100, 0, ("boundary",))
+
+    status = runtime.status()[0]
+    assert [event.args[0] for event in plugin.events] == ["first", "boundary"]
+    assert status.calls == 2
+    assert status.throttled == 1
+    assert status.skipped == 1
+
+
+def test_throttle_is_independent_for_each_stacked_subscription() -> None:
+    class TwoEvents(Plugin):
+        @notification.on("messages_read", throttle=1.0)
+        @notification.on("messages_deleted", throttle=1.0)
+        def changed(self, event: NotificationEvent) -> None:
+            self.events.append(event)
+
+    now = 20.0
+    plugin = TwoEvents()
+    backend = FakeBackend()
+    runtime = NotificationRuntime(plugin, backend=backend, clock=lambda: now)
+    runtime.load()
+
+    backend.callbacks[0](100, 0, ())
+    backend.callbacks[1](101, 0, ())
+    backend.callbacks[0](100, 0, ())
+
+    assert [event.name for event in plugin.events] == ["messages_deleted", "messages_read"]
+    assert [
+        status.throttled for status in runtime.status() if status.name == "changed"
+    ] == [1, 0]
+
+
+def test_failed_delivered_call_also_starts_throttle_window() -> None:
+    class BrokenPlugin(Plugin):
+        @notification.on("new_messages", throttle=1.0)
+        def messages(self, event: NotificationEvent) -> None:
+            del event
+            raise RuntimeError("still delivered")
+
+    now = 30.0
+    backend = FakeBackend()
+    runtime = NotificationRuntime(BrokenPlugin(), backend=backend, clock=lambda: now)
+    runtime.load()
+    backend.callbacks[0](100, 0, ())
+    now = 30.1
+    backend.callbacks[0](100, 0, ())
+
+    status = runtime.status()[0]
+    assert status.calls == 1
+    assert status.errors == 1
+    assert status.throttled == 1

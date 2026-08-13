@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 
 from noverlib.errors import RegisterError
@@ -28,8 +29,10 @@ class NotificationHandlerState:
     errors: int = 0
     skipped: int = 0
     invalid_args: int = 0
+    throttled: int = 0
     disabled: bool = False
     last_error: str | None = None
+    last_call_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +46,7 @@ class NotificationHandlerStatus:
     errors: int
     skipped: int
     invalid_args: int
+    throttled: int
     disabled: bool
     last_error: str | None
 
@@ -55,9 +59,11 @@ class NotificationRuntime:
         plugin: Any,
         *,
         backend: NotificationBackend | None = None,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
         self.plugin = plugin
         self.backend = backend or AndroidNotificationBackend()
+        self._clock = clock
         self._states = self._find_handlers()
         self._loaded = False
 
@@ -126,6 +132,7 @@ class NotificationRuntime:
                 errors=state.errors,
                 skipped=state.skipped,
                 invalid_args=state.invalid_args,
+                throttled=state.throttled,
                 disabled=state.disabled,
                 last_error=state.last_error,
             )
@@ -177,6 +184,11 @@ class NotificationRuntime:
                     f"{raw_id}: expected {self._args_label(state.info)}, got {len(args)}"
                 )
                 return
+            now = self._clock()
+            if self._throttled(state, now):
+                state.skipped += 1
+                state.throttled += 1
+                return
             event = NotificationEvent(
                 plugin=self.plugin,
                 name=state.info.event if isinstance(state.info.event, str) else None,
@@ -185,6 +197,7 @@ class NotificationRuntime:
                 args=args,
             )
             state.calls += 1
+            state.last_call_at = now
             try:
                 state.function(event)
             except Exception as error:
@@ -194,6 +207,12 @@ class NotificationRuntime:
             state.last_error = None
 
         return callback
+
+    @staticmethod
+    def _throttled(state: NotificationHandlerState, now: float) -> bool:
+        interval = state.info.throttle
+        previous = state.last_call_at
+        return interval is not None and previous is not None and now - previous < interval
 
     @staticmethod
     def _args_match(state: NotificationHandlerState, count: int) -> bool:
