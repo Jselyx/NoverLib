@@ -17,6 +17,11 @@ from noverlib.notification.decorators import (
     get_notification_info,
     notification,
 )
+from noverlib.notification.runtime import (
+    NotificationHandlerState,
+    NotificationHandlerStatus,
+    NotificationRuntime,
+)
 
 __all__ = [
     "KNOWN_NOTIFICATIONS",
@@ -24,9 +29,12 @@ __all__ = [
     "NotificationBackend",
     "NotificationDefinition",
     "NotificationEvent",
+    "NotificationHandlerState",
+    "NotificationHandlerStatus",
     "NotificationInfo",
     "NotificationName",
     "NotificationRegistration",
+    "NotificationRuntime",
     "get_notification_definition",
     "get_notification_info",
     "notification",
