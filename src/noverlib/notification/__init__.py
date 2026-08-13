@@ -7,11 +7,19 @@ from noverlib.notification.catalog import (
     get_notification_definition,
 )
 from noverlib.notification.contracts import NotificationEvent
+from noverlib.notification.decorators import (
+    NotificationInfo,
+    get_notification_info,
+    notification,
+)
 
 __all__ = [
     "KNOWN_NOTIFICATIONS",
     "NotificationDefinition",
     "NotificationEvent",
+    "NotificationInfo",
     "NotificationName",
     "get_notification_definition",
+    "get_notification_info",
+    "notification",
 ]
