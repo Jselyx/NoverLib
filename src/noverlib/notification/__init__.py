@@ -1,5 +1,10 @@
 """Declarative NotificationCenter API."""
 
+from noverlib.notification.backend import (
+    AndroidNotificationBackend,
+    NotificationBackend,
+    NotificationRegistration,
+)
 from noverlib.notification.catalog import (
     KNOWN_NOTIFICATIONS,
     NotificationDefinition,
@@ -15,10 +20,13 @@ from noverlib.notification.decorators import (
 
 __all__ = [
     "KNOWN_NOTIFICATIONS",
+    "AndroidNotificationBackend",
+    "NotificationBackend",
     "NotificationDefinition",
     "NotificationEvent",
     "NotificationInfo",
     "NotificationName",
+    "NotificationRegistration",
     "get_notification_definition",
     "get_notification_info",
     "notification",
