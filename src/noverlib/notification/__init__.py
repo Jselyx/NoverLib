@@ -22,10 +22,12 @@ from noverlib.notification.runtime import (
     NotificationHandlerStatus,
     NotificationRuntime,
 )
+from noverlib.notification.testing import DesktopNotificationBackend
 
 __all__ = [
     "KNOWN_NOTIFICATIONS",
     "AndroidNotificationBackend",
+    "DesktopNotificationBackend",
     "NotificationBackend",
     "NotificationDefinition",
     "NotificationEvent",
